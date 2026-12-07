@@ -83,7 +83,7 @@
 
 ```bash
 # 1. 克隆仓库到固定目录
-git clone https://github.com/zein-superagent/paseo_common_plugin.git ~/paseo_common_plugin
+git clone https://github.com/ErrorIsNullHub/paseo_common_plugin.git ~/paseo_common_plugin
 cd ~/paseo_common_plugin
 
 # 2. 执行一键安装（需要已开启 pluginsEnabled）
@@ -138,7 +138,7 @@ paseo plugin install anh-chu/switch-provider --id switch-provider
 
 ```powershell
 # 1. 克隆仓库到固定目录（或下载 ZIP 解压到此路径）
-git clone https://github.com/zein-superagent/paseo_common_plugin.git "$env:USERPROFILE\paseo_common_plugin"
+git clone https://github.com/ErrorIsNullHub/paseo_common_plugin.git "$env:USERPROFILE\paseo_common_plugin"
 cd "$env:USERPROFILE\paseo_common_plugin"
 
 # 2. 执行一键安装（需要已开启 pluginsEnabled）
@@ -190,9 +190,9 @@ paseo plugin install anh-chu/switch-provider --id switch-provider
 如果你不想克隆整个仓库，也可以用 Paseo CLI 直接指定子目录安装单个插件（该方式由 Paseo 托管在 `~/.paseo/plugins/` 中，支持 `paseo plugin update`）：
 
 ```bash
-# 语法：paseo plugin install git:zein-superagent/paseo_common_plugin:<插件目录>
-paseo plugin install git:zein-superagent/paseo_common_plugin:paseo-list-continuation
-paseo plugin install git:zein-superagent/paseo_common_plugin:paseo-thinking-translate --id paseo-thinking-translate-local
+# 语法：paseo plugin install git:ErrorIsNullHub/paseo_common_plugin:<插件目录>
+paseo plugin install git:ErrorIsNullHub/paseo_common_plugin:paseo-list-continuation
+paseo plugin install git:ErrorIsNullHub/paseo_common_plugin:paseo-thinking-translate --id paseo-thinking-translate-local
 ```
 
 > 如果你打算在本地修改插件代码并用 `git pull` / `git push` 跨端同步，仍建议使用前文的 `git clone` + 本地目录安装方式。
