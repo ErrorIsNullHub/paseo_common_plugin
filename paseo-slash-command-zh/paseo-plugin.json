@@ -1,0 +1,14 @@
+{
+  "id": "slash-command-zh",
+  "name": "Slash Command Chinese Descriptions",
+  "description": "Localizes built-in slash command descriptions in Paseo's composer command menu into Chinese while keeping command names unchanged.",
+  "translations": {
+    "zh-CN": {
+      "name": "内置斜杠命令说明汉化",
+      "description": "将 Paseo 输入框 / 命令菜单中内置命令的英文说明汉化为中文，保留命令名称不变。"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.17.0"
+  }
+}

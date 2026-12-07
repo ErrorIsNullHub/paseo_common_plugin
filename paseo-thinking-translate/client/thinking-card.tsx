@@ -1,0 +1,603 @@
+import { useTranslation, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { copyText, Icon, Markdown, useToast } from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import type { ThinkingTranslateItemData, TranslationErrorCode } from "../shared/contracts.ts";
+import { DISPLAY_MODES, type DisplayMode } from "../shared/settings.ts";
+import { extractPreviewLine, normalizeReasoningMarkdown } from "../shared/text.ts";
+import { messages } from "./messages.ts";
+import { openPluginSettings, useTranslationSettingsStore } from "./settings-store.ts";
+import { useThinkingTranslation } from "./use-thinking-translation.ts";
+import {
+  resolveEffectiveExpansionMode,
+  shouldExpandReasoningCard,
+  useIsLatestReasoning,
+  useObserveAgentVividFold,
+  useVividCompatStatus,
+} from "./vivid-compat.ts";
+
+type NullableDisplayMode = DisplayMode | null;
+type EnMessages = typeof messages.resources.en;
+type TranslateHook = typeof useTranslation<EnMessages>;
+
+function resolveErrorSummary(
+  code: TranslationErrorCode,
+  t: ReturnType<TranslateHook>["t"],
+): string {
+  switch (code) {
+    case "not_configured":
+      return t("card.errorCodeNotConfigured");
+    case "auth_failed":
+      return t("card.errorCodeAuthFailed");
+    case "rate_limited":
+      return t("card.errorCodeRateLimited");
+    case "timeout":
+      return t("card.errorCodeTimeout");
+    case "network_error":
+      return t("card.errorCodeNetwork");
+    default:
+      return t("card.errorCodeGeneric");
+  }
+}
+
+export function ThinkingCard({
+  agentId,
+  item,
+  timestamp,
+  theme,
+  layout,
+}: PluginTimelineItemProps<ThinkingTranslateItemData>) {
+  const { t } = useTranslation(messages);
+  const toast = useToast();
+  const { values: settings } = useTranslationSettingsStore();
+  const vividStatus = useVividCompatStatus();
+  const { text, phase } = item.data;
+  const isStreaming = phase === "streaming";
+
+  useObserveAgentVividFold(agentId, phase, settings.respectVividFold);
+  const isLatest = useIsLatestReasoning(agentId, timestamp, isStreaming);
+
+  const effectiveExpansionMode = useMemo(
+    () => resolveEffectiveExpansionMode(settings, vividStatus),
+    [settings.expansionMode, settings.defaultCollapsed, vividStatus],
+  );
+
+  const autoExpanded = shouldExpandReasoningCard({
+    effectiveMode: effectiveExpansionMode,
+    isStreaming,
+    isLatest,
+    expandWhileStreaming: settings.expandWhileStreaming,
+  });
+
+  const [localDisplayMode, setLocalDisplayMode] = useState<NullableDisplayMode>(null);
+  const userToggledCollapseRef = useRef(false);
+  const [collapsed, setCollapsed] = useState(() => !autoExpanded);
+
+  useEffect(() => {
+    if (userToggledCollapseRef.current) return;
+    setCollapsed(!autoExpanded);
+  }, [autoExpanded]);
+
+  const effectiveDisplayMode: DisplayMode = localDisplayMode ?? settings.displayMode;
+
+  const translation = useThinkingTranslation({
+    text,
+    phase,
+    settings,
+    isExpanded: !collapsed,
+  });
+
+  const isTranslating =
+    translation.status === "translating" ||
+    translation.status === "streaming" ||
+    translation.status === "checking_cache";
+
+  const statusTitle = useMemo(() => {
+    if (translation.status === "error") {
+      return t("card.titleError");
+    }
+    if (isTranslating) {
+      if (isStreaming) {
+        return t("card.titleStreaming");
+      }
+      if (translation.progress && translation.progress.total > 1) {
+        return t("card.titleTranslatingProgress", {
+          completed: translation.progress.completed,
+          total: translation.progress.total,
+        });
+      }
+      return t("card.titleTranslating");
+    }
+    return t("card.titleIdle");
+  }, [translation.status, translation.progress, isTranslating, isStreaming, t]);
+
+  const headerIconName = useMemo(() => {
+    if (translation.status === "error") return "AlertCircle";
+    if (isTranslating) return "Sparkles";
+    return "Languages";
+  }, [translation.status, isTranslating]);
+
+  const headerIconColor = useMemo(() => {
+    if (translation.status === "error") return theme.colors.statusDanger;
+    return theme.colors.foregroundMuted;
+  }, [translation.status, theme.colors]);
+
+  const subtleBadge = useMemo(() => {
+    if (translation.skipped && !collapsed) return t("card.badgeSameLanguage");
+    if (isStreaming && !isTranslating) return t("card.badgeStreaming");
+    return null;
+  }, [translation.skipped, collapsed, isStreaming, isTranslating, t]);
+
+  const handleToggleCollapse = useCallback(() => {
+    userToggledCollapseRef.current = true;
+    setCollapsed((prev) => !prev);
+  }, []);
+
+  const handleCopy = useCallback(() => {
+    let payload = text;
+    if (effectiveDisplayMode === "translated" && translation.hasTranslation) {
+      payload = translation.translatedText;
+    } else if (
+      effectiveDisplayMode === "bilingual" &&
+      translation.hasTranslation &&
+      !translation.skipped
+    ) {
+      payload = `${translation.translatedText}\n\n---\n\n${text}`;
+    }
+    void copyText(payload)
+      .then(() => {
+        toast.show(t("card.copiedToast"), { variant: "success" });
+      })
+      .catch(() => {
+        toast.error(t("card.copyFailedToast"));
+      });
+  }, [
+    effectiveDisplayMode,
+    translation.hasTranslation,
+    translation.skipped,
+    translation.translatedText,
+    text,
+    toast,
+    t,
+  ]);
+
+  const previewText = useMemo(() => {
+    const source =
+      effectiveDisplayMode !== "original" && translation.hasTranslation
+        ? translation.translatedText
+        : text;
+    if (!source.trim()) return "";
+    return extractPreviewLine(source, layout.compact ? 60 : 108);
+  }, [
+    effectiveDisplayMode,
+    translation.hasTranslation,
+    translation.translatedText,
+    text,
+    layout.compact,
+  ]);
+
+  const normalizedOriginal = useMemo(() => normalizeReasoningMarkdown(text), [text]);
+  const normalizedTranslated = useMemo(
+    () =>
+      translation.hasTranslation
+        ? normalizeReasoningMarkdown(translation.translatedText)
+        : "",
+    [translation.hasTranslation, translation.translatedText],
+  );
+
+  const showManualTranslateButton =
+    !collapsed &&
+    settings.mode === "manual" &&
+    translation.status === "idle" &&
+    !translation.hasTranslation &&
+    text.trim().length > 0;
+
+  const needsSettingsLink =
+    translation.error?.code === "not_configured" || translation.error?.code === "auth_failed";
+
+  const styles = useMemo(
+    () =>
+      StyleSheet.create({
+        card: {
+          backgroundColor: theme.colors.surface1,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 10,
+          overflow: "hidden",
+        },
+        collapsedRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: layout.compact ? 6 : 8,
+          paddingHorizontal: layout.compact ? 10 : 12,
+          paddingVertical: layout.compact ? 7 : 8,
+        },
+        collapsedTitle: {
+          color: theme.colors.foreground,
+          fontSize: layout.compact ? 12 : 12.5,
+          fontWeight: "600",
+          flexShrink: 0,
+        },
+        collapsedPreview: {
+          color: theme.colors.foregroundMuted,
+          fontSize: layout.compact ? 12 : 12.5,
+          flex: 1,
+          minWidth: 0,
+        },
+        header: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: layout.compact ? 6 : 8,
+          paddingHorizontal: layout.compact ? 10 : 12,
+          paddingVertical: layout.compact ? 7 : 8,
+          borderBottomWidth: 1,
+          borderBottomColor: theme.colors.border,
+        },
+        headerLeft: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          flexShrink: 1,
+          minWidth: 0,
+        },
+        title: {
+          color: theme.colors.foreground,
+          fontSize: layout.compact ? 12 : 13,
+          fontWeight: "600",
+          flexShrink: 1,
+        },
+        badge: {
+          backgroundColor: theme.colors.surface2,
+          borderRadius: 999,
+          paddingHorizontal: 6,
+          paddingVertical: 2,
+        },
+        badgeText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 10,
+          fontWeight: "500",
+        },
+        headerRight: {
+          flexDirection: "row",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: layout.compact ? 4 : 6,
+        },
+        segmentGroup: {
+          flexDirection: "row",
+          alignItems: "center",
+          backgroundColor: theme.colors.surface2,
+          borderRadius: 6,
+          padding: 2,
+          gap: 2,
+        },
+        segmentButton: {
+          paddingHorizontal: layout.compact ? 6 : 7,
+          paddingVertical: 2,
+          borderRadius: 4,
+          borderWidth: 1,
+          borderColor: theme.colors.surface2,
+        },
+        segmentButtonActive: {
+          backgroundColor: theme.colors.surface0,
+          borderColor: theme.colors.border,
+        },
+        segmentText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 11,
+          fontWeight: "500",
+        },
+        segmentTextActive: {
+          color: theme.colors.foreground,
+          fontSize: 11,
+          fontWeight: "600",
+        },
+        primaryChip: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          backgroundColor: theme.colors.surface0,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 5,
+          paddingHorizontal: 7,
+          paddingVertical: 2,
+        },
+        primaryChipText: {
+          color: theme.colors.foreground,
+          fontSize: 11,
+          fontWeight: "500",
+        },
+        iconButton: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 4,
+          paddingHorizontal: 4,
+          paddingVertical: 2,
+        },
+        iconButtonText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 11,
+          fontWeight: "500",
+        },
+        body: {
+          paddingHorizontal: layout.compact ? 12 : 14,
+          paddingVertical: layout.compact ? 9 : 10,
+          gap: layout.compact ? 8 : 10,
+          minWidth: 0,
+        },
+        markdownWrap: {
+          minWidth: 0,
+        },
+        dimmedOriginal: {
+          minWidth: 0,
+          opacity: 0.78,
+        },
+        hintRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+        },
+        hintText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 11.5,
+          fontWeight: "500",
+        },
+        dividerSection: {
+          gap: 6,
+          paddingTop: 8,
+          borderTopWidth: 1,
+          borderTopColor: theme.colors.border,
+        },
+        sectionLabel: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 11,
+          fontWeight: "600",
+        },
+        errorBanner: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.statusDanger,
+          borderWidth: 1,
+          borderRadius: 8,
+          paddingHorizontal: layout.compact ? 9 : 10,
+          paddingVertical: 8,
+          gap: 6,
+        },
+        errorHeaderRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+        },
+        errorTitle: {
+          color: theme.colors.statusDanger,
+          fontSize: 12,
+          fontWeight: "600",
+          flex: 1,
+        },
+        errorMessage: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 11.5,
+          lineHeight: 16,
+        },
+        errorActions: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          gap: 8,
+          marginTop: 2,
+        },
+        errorActionBtn: {
+          backgroundColor: theme.colors.surface1,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 6,
+          paddingHorizontal: 9,
+          paddingVertical: 4,
+        },
+        errorActionText: {
+          color: theme.colors.foreground,
+          fontSize: 11.5,
+          fontWeight: "600",
+        },
+      }),
+    [theme, layout.compact],
+  );
+
+  const viewLabels: Readonly<Record<DisplayMode, string>> = useMemo(
+    () => ({
+      translated: t("card.viewTranslated"),
+      bilingual: t("card.viewBilingual"),
+      original: t("card.viewOriginal"),
+    }),
+    [t],
+  );
+
+  if (collapsed) {
+    return (
+      <View style={styles.card}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("card.expandA11y")}
+          onPress={handleToggleCollapse}
+          style={styles.collapsedRow}
+        >
+          <Icon name={headerIconName} size={13} color={headerIconColor} />
+          <Text style={styles.collapsedTitle} numberOfLines={1}>
+            {statusTitle}
+          </Text>
+          {previewText ? (
+            <Text style={styles.collapsedPreview} numberOfLines={1}>
+              {previewText}
+            </Text>
+          ) : null}
+          <Icon name="ChevronDown" size={14} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      </View>
+    );
+  }
+
+  return (
+    <View style={styles.card}>
+      <View style={styles.header}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("card.collapseA11y")}
+          onPress={handleToggleCollapse}
+          style={styles.headerLeft}
+        >
+          <Icon name={headerIconName} size={14} color={headerIconColor} />
+          <Text style={styles.title} numberOfLines={1}>
+            {statusTitle}
+          </Text>
+          {subtleBadge ? (
+            <View style={styles.badge}>
+              <Text style={styles.badgeText}>{subtleBadge}</Text>
+            </View>
+          ) : null}
+        </Pressable>
+
+        <View style={styles.headerRight}>
+          {showManualTranslateButton ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("card.translateAction")}
+              onPress={translation.translateNow}
+              style={styles.primaryChip}
+            >
+              <Icon name="Languages" size={11} color={theme.colors.foreground} />
+              <Text style={styles.primaryChipText}>{t("card.translateAction")}</Text>
+            </Pressable>
+          ) : null}
+
+          <View style={styles.segmentGroup}>
+            {DISPLAY_MODES.map((mode) => {
+              const active = effectiveDisplayMode === mode;
+              return (
+                <Pressable
+                  key={mode}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => setLocalDisplayMode(mode)}
+                  style={[styles.segmentButton, active ? styles.segmentButtonActive : null]}
+                >
+                  <Text style={active ? styles.segmentTextActive : styles.segmentText}>
+                    {viewLabels[mode]}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("card.copyAction")}
+            onPress={handleCopy}
+            style={styles.iconButton}
+          >
+            <Icon name="Copy" size={11} color={theme.colors.foregroundMuted} />
+            {!layout.compact ? (
+              <Text style={styles.iconButtonText}>{t("card.copyAction")}</Text>
+            ) : null}
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("card.collapseA11y")}
+            onPress={handleToggleCollapse}
+            style={styles.iconButton}
+          >
+            <Icon name="ChevronUp" size={14} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        </View>
+      </View>
+
+      <View style={styles.body}>
+        {translation.status === "error" && translation.error ? (
+          <View style={styles.errorBanner} accessibilityRole="alert">
+            <View style={styles.errorHeaderRow}>
+              <Icon name="AlertCircle" size={14} color={theme.colors.statusDanger} />
+              <Text style={styles.errorTitle}>
+                {resolveErrorSummary(translation.error.code, t)}
+              </Text>
+            </View>
+            {translation.error.message ? (
+              <Text style={styles.errorMessage}>{translation.error.message}</Text>
+            ) : null}
+            <View style={styles.errorActions}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={translation.retry}
+                style={styles.errorActionBtn}
+              >
+                <Text style={styles.errorActionText}>{t("card.retryAction")}</Text>
+              </Pressable>
+              {needsSettingsLink ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => openPluginSettings("translation")}
+                  style={styles.errorActionBtn}
+                >
+                  <Text style={styles.errorActionText}>{t("card.openSettingsAction")}</Text>
+                </Pressable>
+              ) : null}
+            </View>
+          </View>
+        ) : null}
+
+        {effectiveDisplayMode === "original" ? (
+          <View style={styles.markdownWrap}>
+            <Markdown>{normalizedOriginal}</Markdown>
+          </View>
+        ) : effectiveDisplayMode === "translated" ? (
+          translation.hasTranslation ? (
+            <View style={styles.markdownWrap}>
+              <Markdown>{normalizedTranslated}</Markdown>
+            </View>
+          ) : (
+            <>
+              {isTranslating ? (
+                <View style={styles.hintRow}>
+                  <Icon name="Sparkles" size={11} color={theme.colors.foregroundMuted} />
+                  <Text style={styles.hintText}>{t("card.translatingHint")}</Text>
+                </View>
+              ) : null}
+              <View style={styles.dimmedOriginal}>
+                <Markdown>{normalizedOriginal}</Markdown>
+              </View>
+            </>
+          )
+        ) : translation.skipped ? (
+          <View style={styles.markdownWrap}>
+            <Markdown>{normalizedOriginal}</Markdown>
+          </View>
+        ) : translation.hasTranslation ? (
+          <>
+            <View style={styles.markdownWrap}>
+              <Markdown>{normalizedTranslated}</Markdown>
+            </View>
+            <View style={styles.dividerSection}>
+              <Text style={styles.sectionLabel}>{t("card.originalSectionLabel")}</Text>
+              <View style={styles.dimmedOriginal}>
+                <Markdown>{normalizedOriginal}</Markdown>
+              </View>
+            </View>
+          </>
+        ) : (
+          <>
+            {isTranslating ? (
+              <View style={styles.hintRow}>
+                <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+                <Text style={styles.hintText}>{t("card.translatingHint")}</Text>
+              </View>
+            ) : null}
+            <View style={styles.dimmedOriginal}>
+              <Markdown>{normalizedOriginal}</Markdown>
+            </View>
+          </>
+        )}
+      </View>
+    </View>
+  );
+}

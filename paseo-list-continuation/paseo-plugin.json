@@ -1,0 +1,14 @@
+{
+  "id": "list-continuation",
+  "name": "List Continuation",
+  "description": "Continues ordered and bulleted lists, renumbers subsequent items on insertion, and indents hierarchy levels with Space in Paseo's desktop or web message field.",
+  "translations": {
+    "zh-CN": {
+      "name": "列表自动续号",
+      "description": "在 Paseo 桌面版或网页版的消息输入框中自动延续有序与无序列表、插入时顺延后续序号，并支持按空格缩进为子层级。"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.17.4"
+  }
+}

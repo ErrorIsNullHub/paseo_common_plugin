@@ -1,0 +1,19 @@
+{
+  "id": "paseo-thinking-translate",
+  "name": "Thinking Translate (Local)",
+  "description": "Translates agent reasoning blocks with paragraph-stable display, smart language detection, persistent caching, bilingual view switching, and Vivid Activity slot integration.",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/preview-timeline.png",
+    "assets/preview-settings.png"
+  ],
+  "requirements": {
+    "paseo": ">=0.17.1"
+  },
+  "translations": {
+    "zh-CN": {
+      "name": "思考翻译（本地版）",
+      "description": "翻译 Agent 思考过程，支持段落稳定呈现、同语种智能跳过、本地持久化缓存、译文/双语/原文切换及 Vivid Activity 插槽集成。"
+    }
+  }
+}

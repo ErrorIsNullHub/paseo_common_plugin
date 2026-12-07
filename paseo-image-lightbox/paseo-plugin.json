@@ -1,0 +1,14 @@
+{
+  "id": "image-lightbox",
+  "name": "Image Lightbox",
+  "description": "Floating in-agent image gallery and multi-image lightbox supporting both agent-generated and user-sent images",
+  "translations": {
+    "zh-CN": {
+      "name": "悬浮图片灯箱",
+      "description": "在 Agent 页面直接悬浮查看本会话全部图片（含 Agent 生成图与用户发送图），点聊天图即开多图灯箱支持左右切图与缩放"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.17.0"
+  }
+}

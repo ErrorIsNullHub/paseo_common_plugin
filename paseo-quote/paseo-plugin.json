@@ -1,0 +1,14 @@
+{
+  "id": "quote",
+  "name": "Quote (AGY Style)",
+  "description": "Quote selected chat text with an AGY-style single-line composer quote bar and clean quoted message bubbles",
+  "translations": {
+    "zh-CN": {
+      "name": "划词引用（AGY 风格）",
+      "description": "支持划词引用、输入框顶部单行蓝色引用条与 AGY 风格消息气泡展示，并保留快捷回复与侧聊功能"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.17.0"
+  }
+}

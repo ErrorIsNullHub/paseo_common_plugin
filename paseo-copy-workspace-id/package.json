@@ -1,0 +1,25 @@
+{
+  "name": "paseo-copy-workspace-id",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Copy Paseo workspace IDs from sidebar context menus, kebab menus, Command Center, and slash commands",
+  "files": [
+    "OVERVIEW.md",
+    "paseo-plugin.json",
+    "index.client.tsx",
+    "client/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test client/workspace-id.test.ts"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.17.4",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  },
+  "license": "MIT"
+}

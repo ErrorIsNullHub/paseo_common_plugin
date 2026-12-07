@@ -1,0 +1,14 @@
+{
+  "id": "copy-workspace-id",
+  "name": "Copy Workspace ID",
+  "description": "Adds a Copy workspace ID action to sidebar workspace context menus, kebab menus, Command Center, and /workspace-id.",
+  "translations": {
+    "zh-CN": {
+      "name": "复制工作区 ID",
+      "description": "在侧栏工作区右键菜单、三点菜单、命令面板和 /workspace-id 中提供一键复制工作区 ID 功能。"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.17.4"
+  }
+}

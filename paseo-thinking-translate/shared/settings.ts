@@ -1,0 +1,281 @@
+import { defineSettings } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const TARGET_LANGUAGES = [
+  "zh-CN",
+  "zh-TW",
+  "en",
+  "ja",
+  "ko",
+  "fr",
+  "de",
+  "es",
+] as const;
+
+export const TargetLanguageSchema = z.enum(TARGET_LANGUAGES);
+export type TargetLanguage = z.infer<typeof TargetLanguageSchema>;
+
+export const TARGET_LANGUAGE_NAMES: Readonly<Record<TargetLanguage, { native: string; english: string }>> = {
+  "zh-CN": { native: "简体中文", english: "Simplified Chinese" },
+  "zh-TW": { native: "繁體中文", english: "Traditional Chinese" },
+  en: { native: "English", english: "English" },
+  ja: { native: "日本語", english: "Japanese" },
+  ko: { native: "한국어", english: "Korean" },
+  fr: { native: "Français", english: "French" },
+  de: { native: "Deutsch", english: "German" },
+  es: { native: "Español", english: "Spanish" },
+};
+
+export const PROVIDER_KINDS = [
+  "openai-compatible",
+  "openai-custom",
+  "anthropic",
+  "gemini",
+  "google-free",
+] as const;
+
+export const ProviderKindSchema = z.enum(PROVIDER_KINDS);
+export type ProviderKind = z.infer<typeof ProviderKindSchema>;
+
+export const DISPLAY_MODES = ["translated", "bilingual", "original"] as const;
+export const DisplayModeSchema = z.enum(DISPLAY_MODES);
+export type DisplayMode = z.infer<typeof DisplayModeSchema>;
+
+export const TRANSLATION_MODES = ["auto", "manual"] as const;
+export const TranslationModeSchema = z.enum(TRANSLATION_MODES);
+export type TranslationMode = z.infer<typeof TranslationModeSchema>;
+
+export const EXPANSION_MODES = ["auto", "latest", "never", "always"] as const;
+export const ExpansionModeSchema = z.enum(EXPANSION_MODES);
+export type ExpansionMode = z.infer<typeof ExpansionModeSchema>;
+
+export const STREAM_STYLES = ["paragraph", "complete", "live"] as const;
+export const StreamStyleSchema = z.enum(STREAM_STYLES);
+export type StreamStyle = z.infer<typeof StreamStyleSchema>;
+
+export interface ProviderPreset {
+  readonly id: string;
+  readonly label: string;
+  readonly provider: ProviderKind;
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly apiKeyEnvVar: string;
+  readonly requiresApiKey: boolean;
+}
+
+export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
+  {
+    id: "openai",
+    label: "OpenAI",
+    provider: "openai-compatible",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4.1-mini",
+    apiKeyEnvVar: "OPENAI_API_KEY",
+    requiresApiKey: true,
+  },
+  {
+    id: "deepseek",
+    label: "DeepSeek",
+    provider: "openai-compatible",
+    baseUrl: "https://api.deepseek.com/v1",
+    model: "deepseek-chat",
+    apiKeyEnvVar: "DEEPSEEK_API_KEY",
+    requiresApiKey: true,
+  },
+  {
+    id: "openrouter",
+    label: "OpenRouter",
+    provider: "openai-compatible",
+    baseUrl: "https://openrouter.ai/api/v1",
+    model: "google/gemini-2.5-flash",
+    apiKeyEnvVar: "OPENROUTER_API_KEY",
+    requiresApiKey: true,
+  },
+  {
+    id: "siliconflow",
+    label: "SiliconFlow (Hunyuan-MT)",
+    provider: "openai-compatible",
+    baseUrl: "https://api.siliconflow.cn/v1",
+    model: "tencent/Hunyuan-MT-7B",
+    apiKeyEnvVar: "SILICONFLOW_API_KEY",
+    requiresApiKey: true,
+  },
+  {
+    id: "ollama",
+    label: "Ollama (Local)",
+    provider: "openai-compatible",
+    baseUrl: "http://127.0.0.1:11434/v1",
+    model: "qwen2.5:7b",
+    apiKeyEnvVar: "",
+    requiresApiKey: false,
+  },
+  {
+    id: "anthropic",
+    label: "Anthropic",
+    provider: "anthropic",
+    baseUrl: "https://api.anthropic.com",
+    model: "claude-3-5-haiku-latest",
+    apiKeyEnvVar: "ANTHROPIC_API_KEY",
+    requiresApiKey: true,
+  },
+  {
+    id: "gemini",
+    label: "Google Gemini",
+    provider: "gemini",
+    baseUrl: "https://generativelanguage.googleapis.com",
+    model: "gemini-2.5-flash",
+    apiKeyEnvVar: "GEMINI_API_KEY",
+    requiresApiKey: true,
+  },
+  {
+    id: "google-free",
+    label: "Google Translate (Free)",
+    provider: "google-free",
+    baseUrl: "https://translate.googleapis.com",
+    model: "gtx",
+    apiKeyEnvVar: "",
+    requiresApiKey: false,
+  },
+  {
+    id: "custom-path",
+    label: "Custom path",
+    provider: "openai-custom",
+    baseUrl: "",
+    model: "",
+    apiKeyEnvVar: "",
+    requiresApiKey: true,
+  },
+] as const;
+
+/**
+ * Canonical credential scope for a provider endpoint. The completion path is
+ * an implementation detail and must not create a second credential scope.
+ */
+export function canonicalCredentialDestination(provider: ProviderKind, baseUrl: string): string | null {
+  if (provider === "google-free") return "google-free:https://translate.googleapis.com";
+  const raw = baseUrl.trim();
+  if (!raw) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) return null;
+  if (provider === "openai-custom") return `${provider}:${url.origin}${url.pathname}${url.search}`;
+  url.search = "";
+  url.hash = "";
+  let pathname = url.pathname.replace(/\/+$/, "");
+  if (provider === "openai-compatible") pathname = pathname.replace(/\/chat\/completions$/i, "");
+  if (provider === "anthropic") pathname = pathname.replace(/\/v1(?:\/messages)?$/i, "");
+  if (provider === "gemini") pathname = pathname.replace(/\/v1beta(?:\/models\/[^/]+(?::streamGenerateContent)?)?$/i, "");
+  pathname = pathname.replace(/\/+$/, "");
+  return `${provider}:${url.origin}${pathname}`;
+}
+
+export function defaultEnvVarForDestination(provider: ProviderKind, baseUrl: string): string | null {
+  const destination = canonicalCredentialDestination(provider, baseUrl);
+  if (!destination) return null;
+  return PROVIDER_PRESETS.find(
+    (preset) => preset.apiKeyEnvVar && canonicalCredentialDestination(preset.provider, preset.baseUrl) === destination,
+  )?.apiKeyEnvVar ?? null;
+}
+
+export function isEnvVarApprovedForDestination(input: {
+  provider: ProviderKind;
+  baseUrl: string;
+  apiKeyEnvVar: string;
+  approvedDestination: string;
+}): boolean {
+  const destination = canonicalCredentialDestination(input.provider, input.baseUrl);
+  const envVar = input.apiKeyEnvVar.trim();
+  if (!destination || !envVar || input.provider === "google-free") return false;
+  const approvedDestination = input.approvedDestination.trim();
+  return approvedDestination
+    ? approvedDestination === destination
+    : defaultEnvVarForDestination(input.provider, input.baseUrl) === envVar;
+}
+
+export function defaultBaseUrlForProvider(provider: ProviderKind): string {
+  switch (provider) {
+    case "openai-compatible":
+      return "https://api.openai.com/v1";
+    case "openai-custom":
+      return "";
+    case "anthropic":
+      return "https://api.anthropic.com";
+    case "gemini":
+      return "https://generativelanguage.googleapis.com";
+    case "google-free":
+      return "https://translate.googleapis.com";
+  }
+}
+
+export function defaultModelForProvider(provider: ProviderKind): string {
+  switch (provider) {
+    case "openai-compatible":
+      return "gpt-4.1-mini";
+    case "openai-custom":
+      return "";
+    case "anthropic":
+      return "claude-3-5-haiku-latest";
+    case "gemini":
+      return "gemini-2.5-flash";
+    case "google-free":
+      return "gtx";
+  }
+}
+
+export function isLocalOpenAiEndpoint(provider: ProviderKind, baseUrl: string): boolean {
+  if (provider !== "openai-compatible" && provider !== "openai-custom") return false;
+  try {
+    const url = new URL(baseUrl);
+    return (url.protocol === "http:" || url.protocol === "https:") &&
+      !url.username && !url.password && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export const translationSettingsSchema = z.object({
+  enabled: z.boolean().default(true),
+  mode: TranslationModeSchema.default("auto"),
+  targetLanguage: TargetLanguageSchema.default("zh-CN"),
+  displayMode: DisplayModeSchema.default("translated"),
+  expansionMode: ExpansionModeSchema.default("auto"),
+  defaultCollapsed: z.boolean().default(false),
+  expandWhileStreaming: z.boolean().default(true),
+  translateCollapsed: z.boolean().default(false),
+  respectVividFold: z.boolean().default(true),
+  skipSameLanguage: z.boolean().default(true),
+  streamStyle: StreamStyleSchema.default("paragraph"),
+  streamWhileThinking: z.boolean().default(true),
+  streamDebounceMs: z.number().int().min(200).max(5000).default(1000),
+  showComposerToggle: z.boolean().default(true),
+  provider: ProviderKindSchema.default("openai-compatible"),
+  baseUrl: z.string().trim().max(512).default("https://api.openai.com/v1"),
+  model: z.string().trim().max(256).default("gpt-4.1-mini"),
+  apiKeyEnvVar: z.string().trim().max(128).default("OPENAI_API_KEY"),
+  apiKeyEnvVarDestination: z.string().trim().max(5000).default(""),
+  customPrompt: z.string().max(2000).default(""),
+  timeoutMs: z.number().int().min(3000).max(120000).default(30000),
+  maxConcurrency: z.number().int().min(1).max(8).default(3),
+  cacheEnabled: z.boolean().default(true),
+});
+
+export type TranslationSettingsValues = z.output<typeof translationSettingsSchema>;
+
+export const translationSettings = defineSettings({
+  id: "translation",
+  scope: "host",
+  version: 1,
+  schema: translationSettingsSchema,
+});
+
+export const DEFAULT_TRANSLATION_SETTINGS: TranslationSettingsValues =
+  translationSettingsSchema.parse({});
+
+export function parseTranslationSettings(raw: unknown): TranslationSettingsValues {
+  const parsed = translationSettingsSchema.safeParse(raw ?? {});
+  return parsed.success ? parsed.data : DEFAULT_TRANSLATION_SETTINGS;
+}

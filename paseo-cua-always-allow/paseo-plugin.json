@@ -1,0 +1,14 @@
+{
+  "id": "cua-always-allow",
+  "name": "Computer Use Always Allow",
+  "description": "Adds a per-app Always Allow action to Computer Use permission prompts and remembers approved apps.",
+  "translations": {
+    "zh-CN": {
+      "name": "桌面控制总是允许",
+      "description": "在 Computer Use 应用授权弹窗中增加“总是允许”按钮，仅对单个应用生效，并可在插件设置中随时撤销"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.17.0"
+  }
+}
