@@ -1,5 +1,6 @@
-import type { PaseoApi } from "@getpaseo/client";
-import type { PluginSettings } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginSettings } from "@getpaseo/plugin/server";
+
+type PaseoApi = PluginHandlerContext["paseo"];
 import {
   type allowedAppsSchema,
   extractComputerUseAppFromRequest,
