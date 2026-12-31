@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "repository": "https://github.com/ErrorIsNullHub/paseo_common_plugin",
-  "exportedAt": "2026-12-07T14:38:31+08:00",
+  "exportedAt": "2026-12-31T17:55:00+08:00",
   "activePlugins": {
     "local": [
       {
@@ -46,6 +46,17 @@
         "runtime": ["client"],
         "windowsCompat": "compatible",
         "note": "包含插入顺延、无序列表续行与空格缩进子层级。"
+      },
+      {
+        "id": "matrix-theme",
+        "dir": "paseo-matrix-theme",
+        "name": "Matrix Theme",
+        "zhName": "黑客帝国主题",
+        "version": "0.1.0",
+        "requirements": ">=0.22.4",
+        "runtime": ["client"],
+        "windowsCompat": "compatible",
+        "note": "AGY 风格黑客帝国深色主题，含代码雨背景、会话边界流光与新版 PromptEditor 荧光绿光标。"
       },
       {
         "id": "quote",
