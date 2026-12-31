@@ -144,8 +144,8 @@ test("CuaApprovalService auto-approves only the allowed single app and leaves ot
 
   const service = new CuaApprovalService(mockSettings);
 
-  // Allowed app ("Figma") is auto-approved.
-  await service.handlePermissionBefore(
+  // Allowed app ("Figma") returns an `{ type: "allow" }` decision directly without calling respondToPermission.
+  const figmaDecision = await service.handlePermissionBefore(
     "agent-1",
     {
       id: "req-1",
@@ -154,11 +154,11 @@ test("CuaApprovalService auto-approves only the allowed single app and leaves ot
       description: 'Allow Computer Use to use "Figma"?',
       metadata: { serverName: "cua_repl" },
     },
-    mockPaseo,
   );
+  assert.deepEqual(figmaDecision, { type: "allow" });
 
-  // Other app ("Finder") is NOT auto-approved.
-  await service.handlePermissionBefore(
+  // Other app ("Finder") is NOT auto-approved (returns undefined / passthrough).
+  const finderDecision = await service.handlePermissionBefore(
     "agent-1",
     {
       id: "req-2",
@@ -167,17 +167,14 @@ test("CuaApprovalService auto-approves only the allowed single app and leaves ot
       description: 'Allow Computer Use to use "Finder"?',
       metadata: { serverName: "cua_repl" },
     },
-    mockPaseo,
   );
-
-  assert.deepEqual(responded, [
-    { agentId: "agent-1", requestId: "req-1", response: { behavior: "allow" } },
-  ]);
+  assert.equal(finderDecision, undefined);
+  assert.deepEqual(responded, []);
 
   // Revoking Figma stops auto-approval immediately.
   storedApps = [];
   service.applySettingsUpdate([]);
-  await service.handlePermissionBefore(
+  const revokedDecision = await service.handlePermissionBefore(
     "agent-1",
     {
       id: "req-3",
@@ -186,17 +183,17 @@ test("CuaApprovalService auto-approves only the allowed single app and leaves ot
       description: 'Allow Computer Use to use "Figma"?',
       metadata: { serverName: "cua_repl" },
     },
-    mockPaseo,
   );
-  assert.equal(responded.length, 1);
+  assert.equal(revokedDecision, undefined);
+  assert.equal(responded.length, 0);
 
   // approvePendingForApp approves matching Figma pending requests (including pre-existing ones)
-  // without touching Finder.
+  // without touching Finder or the already hook-approved req-1.
   storedApps = ["Figma"];
   const approvedCount = await service.approvePendingForApp("Figma", "agent-1", mockPaseo);
   assert.equal(approvedCount, 2);
   assert.deepEqual(
-    responded.slice(1).map((r) => r.requestId).sort(),
+    responded.map((r) => r.requestId).sort(),
     ["req-3", "req-existing-figma"],
   );
 });

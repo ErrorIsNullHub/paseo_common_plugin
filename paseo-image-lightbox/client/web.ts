@@ -624,11 +624,14 @@ const STYLE = `
   box-shadow: var(--pl-shadow);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
+  -webkit-app-region: no-drag !important;
+  app-region: no-drag !important;
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
   transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
 }
+.pill > * { pointer-events: none; }
 .pill:hover {
   background: var(--pl-elevated);
   border-color: var(--pl-accent);
@@ -664,9 +667,15 @@ const STYLE = `
   box-shadow: var(--pl-shadow);
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
+  -webkit-app-region: no-drag !important;
+  app-region: no-drag !important;
   overflow: hidden;
   user-select: none;
   -webkit-user-select: none;
+}
+.popover * {
+  -webkit-app-region: no-drag !important;
+  app-region: no-drag !important;
 }
 .popover.open { display: flex; }
 
@@ -709,6 +718,7 @@ const STYLE = `
   font-weight: 500;
   cursor: pointer;
 }
+.icon-btn > * { pointer-events: none; }
 .icon-btn:hover:not(:disabled) { background: var(--pl-hover); }
 .icon-btn:disabled { opacity: 0.35; cursor: default; }
 
@@ -829,6 +839,13 @@ const STYLE = `
 }
 
 /* Full-screen Multi-Image Lightbox */
+:host([data-lightbox-open]) {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 2147483600 !important;
+  -webkit-app-region: no-drag !important;
+  app-region: no-drag !important;
+}
 .lightbox {
   position: fixed;
   inset: 0;
@@ -840,8 +857,14 @@ const STYLE = `
   font-family: var(--pl-font);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
+  -webkit-app-region: no-drag !important;
+  app-region: no-drag !important;
   user-select: none;
   -webkit-user-select: none;
+}
+.lightbox * {
+  -webkit-app-region: no-drag !important;
+  app-region: no-drag !important;
 }
 .lightbox.open { display: flex; }
 
@@ -918,6 +941,7 @@ const STYLE = `
   font-weight: 500;
   cursor: pointer;
 }
+.lb-btn > * { pointer-events: none; }
 .lb-btn:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.16);
 }
@@ -967,6 +991,7 @@ const STYLE = `
   z-index: 3;
   transition: background 0.15s ease, transform 0.15s ease;
 }
+.lb-nav > * { pointer-events: none; }
 .lb-nav:hover:not(:disabled) {
   background: rgba(37, 99, 235, 0.85);
   transform: translateY(-50%) scale(1.06);
@@ -1233,9 +1258,62 @@ export function installFloatingImageLightbox(
     if (popoverOpen) renderPopoverGrid();
   }
 
+  // Track which agentIds belong to this plugin's host so remote-host or closed tabs
+  // never trigger repeated AgentNotFoundError RPCs on the local daemon.
+  const knownHostAgents = new Set<string>();
+  const missingHostAgents = new Set<string>();
+  let hostAgentIndexLoaded = false;
+  let hostAgentListInflight: Promise<void> | null = null;
+
+  async function refreshHostAgentIndex(): Promise<void> {
+    if (hostAgentListInflight) return hostAgentListInflight;
+    hostAgentListInflight = (async () => {
+      try {
+        const listed = await client.paseo.agents.list({});
+        for (const entry of listed.entries) {
+          knownHostAgents.add(entry.agent.id);
+          missingHostAgents.delete(entry.agent.id);
+        }
+        hostAgentIndexLoaded = true;
+      } catch {
+        // Keep current cache on transient network errors.
+      } finally {
+        hostAgentListInflight = null;
+      }
+    })();
+    return hostAgentListInflight;
+  }
+
+  async function agentBelongsToHost(agentId: string): Promise<boolean> {
+    if (knownHostAgents.has(agentId)) return true;
+    try {
+      if (client.composers({ agentId }).length > 0) {
+        knownHostAgents.add(agentId);
+        missingHostAgents.delete(agentId);
+        return true;
+      }
+    } catch {
+      // Older hosts without composers() fall through to agents.list().
+    }
+    if (missingHostAgents.has(agentId)) return false;
+    await refreshHostAgentIndex();
+    if (knownHostAgents.has(agentId)) return true;
+    if (hostAgentIndexLoaded) {
+      missingHostAgents.add(agentId);
+      return false;
+    }
+    return true;
+  }
+
+  function isAgentNotFoundError(cause: unknown): boolean {
+    const msg = cause instanceof Error ? cause.message : String(cause);
+    return /agent not found/i.test(msg);
+  }
+
   let fetchSeq = 0;
   async function refreshDaemonImages(agentId: string | null): Promise<void> {
     if (!agentId || disposed) return;
+    if (!(await agentBelongsToHost(agentId)) || disposed) return;
     const seq = ++fetchSeq;
     try {
       const result = await client.rpc(listAgentImagesRpc, { agentId });
@@ -1244,7 +1322,11 @@ export function installFloatingImageLightbox(
       if (activeAgentId === agentId) {
         recomputeMerged();
       }
-    } catch {
+    } catch (cause) {
+      if (isAgentNotFoundError(cause)) {
+        knownHostAgents.delete(agentId);
+        missingHostAgents.add(agentId);
+      }
       // Fall back silently to DOM-collected images.
     }
   }
@@ -1516,6 +1598,9 @@ export function installFloatingImageLightbox(
     closePopover();
     lbItems = [...items];
     lightboxOpen = true;
+    host.setAttribute("data-lightbox-open", "");
+    host.setAttribute("data-window-no-drag", "");
+    host.setAttribute("data-window-overlay-host", "");
     lightboxEl.setAttribute("class", "lightbox open");
     renderStrip();
     showLightboxImage(startIndex);
@@ -1523,6 +1608,9 @@ export function installFloatingImageLightbox(
 
   function closeLightbox(): void {
     lightboxOpen = false;
+    host.removeAttribute("data-lightbox-open");
+    host.removeAttribute("data-window-no-drag");
+    host.removeAttribute("data-window-overlay-host");
     lightboxEl.setAttribute("class", "lightbox");
     lbImgEl.hidden = true;
     lbImgEl.src = "";
@@ -1932,10 +2020,13 @@ export function installFloatingImageLightbox(
     if (activeAgentId) {
       const openAgentId = activeAgentId;
       const currentItem = initial.startIndex >= 0 ? initial.items[initial.startIndex] : null;
-      void client
-        .rpc(listAgentImagesRpc, { agentId: openAgentId })
+      void agentBelongsToHost(openAgentId)
+        .then((belongs) => {
+          if (!belongs || disposed) return null;
+          return client.rpc(listAgentImagesRpc, { agentId: openAgentId });
+        })
         .then((res) => {
-          if (disposed) return;
+          if (!res || disposed) return;
           daemonCache.set(openAgentId, res.images);
           if (activeAgentId === openAgentId) {
             recomputeMerged();
@@ -1969,7 +2060,12 @@ export function installFloatingImageLightbox(
           lbNextEl.disabled = lbIndex >= lbItems.length - 1;
           renderStrip();
         })
-        .catch(() => {});
+        .catch((cause) => {
+          if (isAgentNotFoundError(cause)) {
+            knownHostAgents.delete(openAgentId);
+            missingHostAgents.add(openAgentId);
+          }
+        });
     }
   }
 
@@ -2206,7 +2302,15 @@ export function installFloatingImageLightbox(
   let unsubAgents: () => void = () => {};
   try {
     unsubAgents = client.paseo.agents.subscribe((update) => {
-      if (disposed || update.kind !== "upsert") return;
+      if (disposed) return;
+      if (update.kind === "remove") {
+        knownHostAgents.delete(update.agentId);
+        missingHostAgents.add(update.agentId);
+        return;
+      }
+      if (update.kind !== "upsert") return;
+      knownHostAgents.add(update.agent.id);
+      missingHostAgents.delete(update.agent.id);
       if (activeAgentId && update.agent.id === activeAgentId) {
         if (agentRefreshTimer !== null) window.clearTimeout(agentRefreshTimer);
         agentRefreshTimer = window.setTimeout(() => {

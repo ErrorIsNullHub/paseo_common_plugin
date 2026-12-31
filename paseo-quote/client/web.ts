@@ -20,18 +20,24 @@ import {
  */
 
 // ---------------------------------------------------------------------------
-// Host DOM contract (Paseo 0.17)
+// Host DOM contract (Paseo 0.17–0.23+)
 
 /** One chat transcript. Inactive tabs keep theirs mounted with `display: none`. */
 const CHAT_SCROLL = '[data-testid="agent-chat-scroll"]';
 /** The composer root wrapper. */
 const COMPOSER_ROOT = '[data-testid="message-input-root"]';
-/** The composer textarea. Every retained chat has one, visible or not. */
-const COMPOSER = "textarea[data-composer-input]";
+/**
+ * The composer input. Paseo 0.23+ renders a TipTap/ProseMirror `[data-prompt-editor]`
+ * contenteditable surface; earlier releases render `<textarea data-composer-input>`.
+ */
+const COMPOSER = "[data-prompt-editor], textarea[data-composer-input]";
 /** The `+` attach button inside the composer toolbar; anchors `inputWrapper`. */
 const ATTACH_BUTTON = '[data-testid="message-input-attach-button"]';
 /** Native attachment tray inside the composer. */
 const ATTACHMENT_TRAY = '[data-testid="composer-attachment-tray"]';
+/** Autocomplete popups (Paseo 0.23+ mounts `composer-autocomplete-popover` in a portal). */
+const AUTOCOMPLETE_POPUP =
+  '[data-testid="composer-autocomplete-popover"], [role="listbox"], [data-testid*="autocomplete"], [data-testid*="mention-menu"], [data-testid*="command-menu"]';
 /** A split-view pane; its tab row names the agent whose chat it shows. */
 const PANE = '[data-testid^="workspace-pane-"]';
 const ACTIVE_AGENT_TAB = '[data-testid^="workspace-tab-agent_"][aria-selected="true"]';
@@ -82,7 +88,9 @@ interface DomEventTarget {
 
 interface DomNode extends DomEventTarget {
   readonly nodeType: number;
+  readonly nodeValue: string | null;
   readonly parentElement: DomElement | null;
+  readonly childNodes: ArrayLike<DomNode>;
   readonly isConnected: boolean;
 }
 
@@ -94,7 +102,9 @@ interface DomStyle {
 }
 
 interface DomElement extends DomNode {
+  readonly tagName: string;
   readonly style: DomStyle;
+  readonly children: ArrayLike<DomElement>;
   readonly offsetWidth: number;
   readonly offsetHeight: number;
   textContent: string | null;
@@ -105,6 +115,7 @@ interface DomElement extends DomNode {
   querySelector(selector: string): DomElement | null;
   querySelectorAll(selector: string): ArrayLike<DomElement>;
   getAttribute(name: string): string | null;
+  hasAttribute(name: string): boolean;
   setAttribute(name: string, value: string): void;
   appendChild<Child extends DomNode>(child: Child): Child;
   insertBefore<Child extends DomNode>(node: Child, child: DomNode | null): Child;
@@ -137,18 +148,24 @@ interface DomTextArea extends DomElement {
   setSelectionRange(start: number, end: number): void;
 }
 
+type DomComposer = DomElement;
+
 interface DomRange {
   readonly startContainer: DomNode;
   readonly endContainer: DomNode;
   readonly commonAncestorContainer: DomNode;
   getClientRects(): ArrayLike<DomRect>;
   getBoundingClientRect(): DomRect;
+  selectNodeContents(node: DomNode): void;
+  collapse(toStart?: boolean): void;
 }
 
 interface DomSelection {
   readonly isCollapsed: boolean;
   readonly rangeCount: number;
   getRangeAt(index: number): DomRange;
+  removeAllRanges(): void;
+  addRange(range: DomRange): void;
   toString(): string;
 }
 
@@ -168,7 +185,9 @@ declare const document: DomEventTarget & {
   readonly body: DomElement;
   createElement(tag: "div"): DomElement;
   createElement(tag: "textarea"): DomTextArea;
-  execCommand(command: "insertText", showUi: boolean, value: string): boolean;
+  createRange(): DomRange;
+  querySelectorAll(selector: string): ArrayLike<DomElement>;
+  execCommand(command: "insertText" | "delete", showUi?: boolean, value?: string): boolean;
 };
 declare const Event: new (type: string, init?: { bubbles?: boolean }) => DomEvent;
 declare const DataTransfer: new () => DomDataTransfer;
@@ -181,9 +200,12 @@ declare const localStorage: { getItem(key: string): string | null };
 declare const navigator: { readonly userAgent: string };
 
 const ELEMENT_NODE = 1;
+const TEXT_NODE = 3;
 
 /** Where the app keeps Settings; the legacy key predates the current one. */
 const APP_SETTINGS_KEYS = ["@paseo:app-settings", "@paseo:settings"];
+
+type SendShortcut = "enter" | "mod-enter";
 
 /** Settings → Sending → Default send, as the composer reads it. */
 function readSendBehavior(): SendBehavior {
@@ -198,6 +220,21 @@ function readSendBehavior(): SendBehavior {
     }
   }
   return "steer";
+}
+
+/** Settings → Sending → Send shortcut, as the composer reads it. */
+function readSendShortcut(): SendShortcut {
+  for (const key of APP_SETTINGS_KEYS) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw === null) continue;
+      const value = (JSON.parse(raw) as { sendShortcut?: unknown }).sendShortcut;
+      return value === "mod-enter" ? "mod-enter" : "enter";
+    } catch {
+      // Unreadable settings fall through to the app's own default.
+    }
+  }
+  return "enter";
 }
 
 /** Only called on the web, where `navigator` exists. */
@@ -216,7 +253,7 @@ interface Snapshot {
   last: DomRect;
   /** Where the selection's text is taken from; supplies the popup colors. */
   anchor: DomElement;
-  composer: DomTextArea | null;
+  composer: DomComposer | null;
   agentId: string | null;
 }
 
@@ -254,7 +291,7 @@ function readSnapshot(ignore: DomElement): Snapshot | null {
     first,
     last,
     anchor: start,
-    composer: usableComposer(nearestUnique(transcript, COMPOSER) as DomTextArea | null),
+    composer: usableComposer(nearestUnique(transcript, COMPOSER)),
     agentId: agentIdOf(nearestUnique(transcript, ACTIVE_AGENT_TAB)),
   };
 }
@@ -272,8 +309,18 @@ function isVisible(element: DomElement): boolean {
   return element.getClientRects().length > 0;
 }
 
-function usableComposer(input: DomTextArea | null): DomTextArea | null {
-  return input && !input.readOnly && !input.disabled ? input : null;
+function isTextArea(element: DomElement): element is DomTextArea {
+  return element.tagName.toUpperCase() === "TEXTAREA";
+}
+
+function usableComposer(input: DomComposer | null): DomComposer | null {
+  if (!input) return null;
+  if (isTextArea(input)) {
+    return !input.readOnly && !input.disabled ? input : null;
+  }
+  if (input.getAttribute("aria-readonly") === "true") return null;
+  if (input.getAttribute("contenteditable") === "false") return null;
+  return input;
 }
 
 function agentIdOf(tab: DomElement | null): string | null {
@@ -304,9 +351,58 @@ function hostMarkdown(target: DomElement): string | null {
 }
 
 // ---------------------------------------------------------------------------
-// Writing into the composer
+// Reading and writing the composer (supports Paseo 0.23+ PromptEditor and legacy textarea)
 
-function setComposerDomValue(input: DomTextArea, next: string): boolean {
+function readInlineNodeText(node: DomNode): string {
+  if (node.nodeType === TEXT_NODE) return node.nodeValue ?? "";
+  if (node.nodeType !== ELEMENT_NODE) return "";
+  const el = node as DomElement;
+  const tokenSource = el.getAttribute("data-token-source");
+  if (tokenSource !== null) return tokenSource;
+  if (el.tagName.toUpperCase() === "BR") {
+    const cls = el.getAttribute("class") ?? "";
+    return cls.includes("ProseMirror-trailingBreak") ? "" : "\n";
+  }
+  let text = "";
+  const children = el.childNodes;
+  for (let i = 0; i < children.length; i += 1) {
+    text += readInlineNodeText(children[i]!);
+  }
+  return text;
+}
+
+/** Extracts plain text from Paseo's TipTap/ProseMirror `[data-prompt-editor]` surface. */
+export function readPromptEditorText(editor: DomElement): string {
+  if (editor.hasAttribute("data-empty")) return "";
+  const blocks = editor.children;
+  if (blocks.length === 0) return readInlineNodeText(editor);
+  const lines: string[] = [];
+  for (let i = 0; i < blocks.length; i += 1) {
+    lines.push(readInlineNodeText(blocks[i]!));
+  }
+  return lines.join("\n");
+}
+
+function readComposerValue(input: DomComposer): string {
+  return isTextArea(input) ? input.value : readPromptEditorText(input);
+}
+
+function isComposerEmpty(input: DomComposer): boolean {
+  if (isTextArea(input)) return input.value === "";
+  return input.hasAttribute("data-empty") || readPromptEditorText(input) === "";
+}
+
+function findPluginComposer(client: PluginClientContext, agentId: string | null) {
+  if (!agentId) return null;
+  try {
+    const composers = client.composers({ agentId });
+    return composers.length > 0 ? composers[0]! : null;
+  } catch {
+    return null;
+  }
+}
+
+function setTextAreaDomValue(input: DomTextArea, next: string): boolean {
   if (!input.isConnected) return false;
   const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value")?.set;
   setter?.call(input, next);
@@ -314,28 +410,106 @@ function setComposerDomValue(input: DomTextArea, next: string): boolean {
   return input.value === next;
 }
 
-function appendToComposer(input: DomTextArea, snippet: string): boolean {
+function setPromptEditorDomValue(input: DomElement, next: string): boolean {
   if (!input.isConnected) return false;
-  const before = input.value;
+  input.focus({ preventScroll: true });
+  const selection = window.getSelection();
+  if (!selection) return false;
+  const range = document.createRange();
+  range.selectNodeContents(input);
+  selection.removeAllRanges();
+  selection.addRange(range);
+  if (next === "") {
+    document.execCommand("delete", false, "");
+  } else {
+    document.execCommand("insertText", false, next);
+  }
+  return readPromptEditorText(input) === next;
+}
+
+function setComposerValue(
+  client: PluginClientContext,
+  agentId: string | null,
+  input: DomComposer,
+  next: string,
+): boolean {
+  if (!input.isConnected) return false;
+  if (isTextArea(input)) {
+    return setTextAreaDomValue(input, next);
+  }
+  const composer = findPluginComposer(client, agentId);
+  if (composer) {
+    try {
+      composer.setPrompt(next);
+      return true;
+    } catch {
+      // Locked or detached composer falls back to DOM editing below.
+    }
+  }
+  return setPromptEditorDomValue(input, next);
+}
+
+function appendToComposer(
+  client: PluginClientContext,
+  agentId: string | null,
+  input: DomComposer,
+  snippet: string,
+): boolean {
+  if (!input.isConnected) return false;
+  if (isTextArea(input)) {
+    const before = input.value;
+    const insert = joinParagraph(before, snippet);
+    const next = before + insert;
+
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(before.length, before.length);
+    let landed = document.execCommand("insertText", false, insert) && input.value === next;
+    if (!landed && input.value === before) {
+      landed = setTextAreaDomValue(input, next);
+    }
+    if (!landed) return false;
+    input.setSelectionRange(next.length, next.length);
+    input.scrollTop = input.scrollHeight;
+    return true;
+  }
+
+  const before = readPromptEditorText(input);
   const insert = joinParagraph(before, snippet);
   const next = before + insert;
+  const composer = findPluginComposer(client, agentId);
+  if (composer) {
+    try {
+      composer.setPrompt(next);
+      void composer
+        .focus({ selection: { start: next.length, end: next.length } })
+        .catch(() => {
+          if (input.isConnected) input.focus({ preventScroll: true });
+        });
+      return true;
+    } catch {
+      // Fall through to DOM insertion below.
+    }
+  }
 
   input.focus({ preventScroll: true });
-  input.setSelectionRange(before.length, before.length);
-  let landed = document.execCommand("insertText", false, insert) && input.value === next;
-  if (!landed && input.value === before) {
-    landed = setComposerDomValue(input, next);
+  const selection = window.getSelection();
+  if (selection) {
+    const range = document.createRange();
+    range.selectNodeContents(input);
+    range.collapse(false);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    if (document.execCommand("insertText", false, insert) && readPromptEditorText(input) === next) {
+      return true;
+    }
   }
-  if (!landed) return false;
-  input.setSelectionRange(next.length, next.length);
-  input.scrollTop = input.scrollHeight;
-  return true;
+  return setPromptEditorDomValue(input, next);
 }
 
 function clearComposerInput(
   client: PluginClientContext,
   agentId: string | null,
-  input: DomTextArea,
+  input: DomComposer,
 ): void {
   if (agentId) {
     for (const composer of client.composers({ agentId })) {
@@ -346,8 +520,12 @@ function clearComposerInput(
       }
     }
   }
-  if (input.value !== "") {
-    setComposerDomValue(input, "");
+  if (!isComposerEmpty(input)) {
+    if (isTextArea(input)) {
+      setTextAreaDomValue(input, "");
+    } else {
+      setPromptEditorDomValue(input, "");
+    }
   }
 }
 
@@ -450,7 +628,7 @@ interface PendingQuote {
 
 interface ComposerQuoteState {
   root: DomElement;
-  textarea: DomTextArea;
+  composer: DomComposer;
   agentId: string | null;
   host: DomElement;
   shadow: DomShadowRoot;
@@ -565,27 +743,30 @@ const COMPOSER_BAR_STYLE = `
  */
 function findComposerInsertionPoint(
   root: DomElement,
-  textarea: DomTextArea,
+  composer: DomComposer,
 ): { parent: DomElement; before: DomElement } | null {
-  let child: DomElement = textarea;
-  for (let parent = textarea.parentElement; parent; child = parent, parent = parent.parentElement) {
+  let child: DomElement = composer;
+  for (let parent = composer.parentElement; parent; child = parent, parent = parent.parentElement) {
     if (parent.querySelector(ATTACH_BUTTON)) {
       return { parent, before: child };
     }
     if (parent === root) break;
   }
-  const fallbackParent = textarea.parentElement;
-  return fallbackParent ? { parent: fallbackParent, before: textarea } : null;
+  const fallbackParent = composer.parentElement;
+  return fallbackParent ? { parent: fallbackParent, before: composer } : null;
 }
 
-function hasOpenAutocomplete(root: DomElement, textarea: DomTextArea): boolean {
-  if (textarea.getAttribute("aria-expanded") === "true") return true;
+function hasOpenAutocomplete(root: DomElement, composer: DomComposer): boolean {
+  if (composer.getAttribute("aria-expanded") === "true") return true;
   const scope = root.closest(PANE) ?? root.parentElement ?? root;
-  const popups = scope.querySelectorAll(
-    '[role="listbox"], [data-testid*="autocomplete"], [data-testid*="mention-menu"], [data-testid*="command-menu"]',
-  );
-  for (let i = 0; i < popups.length; i += 1) {
-    if (isVisible(popups[i]!)) return true;
+  const scopedPopups = scope.querySelectorAll(AUTOCOMPLETE_POPUP);
+  for (let i = 0; i < scopedPopups.length; i += 1) {
+    if (isVisible(scopedPopups[i]!)) return true;
+  }
+  // Paseo 0.23+ portals `composer-autocomplete-popover` outside the split pane into #overlay-root.
+  const globalPopups = document.querySelectorAll('[data-testid="composer-autocomplete-popover"]');
+  for (let i = 0; i < globalPopups.length; i += 1) {
+    if (isVisible(globalPopups[i]!)) return true;
   }
   return false;
 }
@@ -790,7 +971,7 @@ export function installSelectionBar(client: PluginClientContext): () => void {
       removeComposerState(state.root);
       return;
     }
-    applyPalette(state.host, state.textarea);
+    applyPalette(state.host, state.composer);
     state.list.innerHTML = state.quotes
       .map((item) => {
         const display = item.expanded ? item.source.text.trim() : item.preview;
@@ -806,24 +987,24 @@ export function installSelectionBar(client: PluginClientContext): () => void {
   };
 
   const mountComposerQuoteBar = (
-    textarea: DomTextArea,
+    composer: DomComposer,
     agentId: string | null,
   ): ComposerQuoteState | null => {
-    const root = textarea.closest(COMPOSER_ROOT) ?? textarea.parentElement;
+    const root = composer.closest(COMPOSER_ROOT) ?? composer.parentElement;
     if (!root) return null;
 
     const existing = composerStates.get(root);
     if (existing) {
-      existing.textarea = textarea;
+      existing.composer = composer;
       if (agentId) existing.agentId = agentId;
       if (!existing.host.isConnected) {
-        const target = findComposerInsertionPoint(root, textarea);
+        const target = findComposerInsertionPoint(root, composer);
         if (target) target.parent.insertBefore(existing.host, target.before);
       }
       return existing;
     }
 
-    const insertion = findComposerInsertionPoint(root, textarea);
+    const insertion = findComposerInsertionPoint(root, composer);
     if (!insertion) return null;
 
     const barHost = document.createElement("div");
@@ -834,7 +1015,7 @@ export function installSelectionBar(client: PluginClientContext): () => void {
 
     const state: ComposerQuoteState = {
       root,
-      textarea,
+      composer,
       agentId,
       host: barHost,
       shadow: barShadow,
@@ -854,7 +1035,7 @@ export function installSelectionBar(client: PluginClientContext): () => void {
       if (action === "remove") {
         state.quotes = state.quotes.filter((entry) => entry.id !== id);
         renderComposerQuotes(state);
-        state.textarea.focus({ preventScroll: true });
+        state.composer.focus({ preventScroll: true });
       } else if (action === "toggle") {
         state.quotes = state.quotes.map((entry) =>
           entry.id === id ? { ...entry, expanded: !entry.expanded } : entry,
@@ -886,7 +1067,7 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     renderComposerQuotes(state);
 
     if (extraReply && extraReply.trim()) {
-      appendToComposer(snap.composer, extraReply.trim());
+      appendToComposer(client, snap.agentId, snap.composer, extraReply.trim());
     } else {
       snap.composer.focus({ preventScroll: true });
     }
@@ -896,7 +1077,7 @@ export function installSelectionBar(client: PluginClientContext): () => void {
   const submitComposerWithQuotes = (state: ComposerQuoteState, event: DomEvent): void => {
     if (state.submitting || state.quotes.length === 0) return;
 
-    const body = state.textarea.value;
+    const body = readComposerValue(state.composer);
     const sources = state.quotes.map((item) => item.source);
     const fullText = formatQuotesWithReply(sources, body);
     if (!fullText.trim()) return;
@@ -909,7 +1090,7 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     // materialize the quote into the composer prompt so Paseo's own submit carries everything.
     if (!resolvedAgentId || hasNativeAttachments) {
       removeComposerState(state.root);
-      setComposerDomValue(state.textarea, fullText);
+      setComposerValue(client, resolvedAgentId, state.composer, fullText);
       return;
     }
 
@@ -920,18 +1101,18 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     const savedBody = body;
     state.submitting = true;
     removeComposerState(state.root);
-    clearComposerInput(client, resolvedAgentId, state.textarea);
+    clearComposerInput(client, resolvedAgentId, state.composer);
 
     void sendReply(client.paseo, resolvedAgentId, fullText, readSendBehavior()).catch(
       (cause: unknown) => {
         console.error("[quote] Failed to send quoted message", cause);
-        const restored = mountComposerQuoteBar(state.textarea, resolvedAgentId);
+        const restored = mountComposerQuoteBar(state.composer, resolvedAgentId);
         if (restored) {
           restored.quotes = savedQuotes;
           renderComposerQuotes(restored);
         }
         if (savedBody) {
-          setComposerDomValue(state.textarea, savedBody);
+          setComposerValue(client, resolvedAgentId, state.composer, savedBody);
         }
       },
     );
@@ -941,30 +1122,37 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     const event = raw as DomKeyboardEvent;
     if (event.isComposing) return;
     const target = elementOf(event.target);
-    if (!target || !target.matches(COMPOSER)) return;
-    const textarea = target as DomTextArea;
-    const root = textarea.closest(COMPOSER_ROOT) ?? textarea.parentElement;
+    const composer = target?.closest(COMPOSER) ?? null;
+    if (!composer) return;
+    const root = composer.closest(COMPOSER_ROOT) ?? composer.parentElement;
     if (!root) return;
     const state = composerStates.get(root);
     if (!state || state.quotes.length === 0) return;
-    state.textarea = textarea;
+    state.composer = composer;
 
-    if (
-      event.key === "Backspace" &&
-      textarea.value === "" &&
-      textarea.selectionStart === 0 &&
-      textarea.selectionEnd === 0
-    ) {
-      event.preventDefault();
-      state.quotes = state.quotes.slice(0, -1);
-      renderComposerQuotes(state);
-      return;
+    if (event.key === "Backspace") {
+      const atEmptyStart = isTextArea(composer)
+        ? composer.value === "" && composer.selectionStart === 0 && composer.selectionEnd === 0
+        : isComposerEmpty(composer);
+      if (atEmptyStart) {
+        event.preventDefault();
+        event.stopPropagation();
+        state.quotes = state.quotes.slice(0, -1);
+        renderComposerQuotes(state);
+        return;
+      }
     }
 
-    if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
+    if (event.key !== "Enter" || event.shiftKey || event.altKey) {
       return;
     }
-    if (hasOpenAutocomplete(root, textarea)) return;
+    const shortcut = readSendShortcut();
+    const isSubmitKey =
+      shortcut === "mod-enter"
+        ? event.ctrlKey || event.metaKey
+        : !event.ctrlKey && !event.metaKey;
+    if (!isSubmitKey) return;
+    if (hasOpenAutocomplete(root, composer)) return;
 
     submitComposerWithQuotes(state, event);
   };
@@ -978,8 +1166,8 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     if (!state || state.quotes.length === 0) return;
     if (!isComposerSendButton(target, root)) return;
 
-    const textarea = root.querySelector(COMPOSER) as DomTextArea | null;
-    if (textarea) state.textarea = textarea;
+    const composer = root.querySelector(COMPOSER);
+    if (composer) state.composer = composer;
     submitComposerWithQuotes(state, event);
   };
 
@@ -1084,7 +1272,7 @@ export function installSelectionBar(client: PluginClientContext): () => void {
       hide();
       return;
     }
-    if (appendToComposer(snapshot.composer, `${formatQuote(snapshot.source)}\n\n`)) hide();
+    if (appendToComposer(client, snapshot.agentId, snapshot.composer, `${formatQuote(snapshot.source)}\n\n`)) hide();
   };
 
   const copy = () => {
@@ -1103,7 +1291,7 @@ export function installSelectionBar(client: PluginClientContext): () => void {
       hide();
       return;
     }
-    if (appendToComposer(snapshot.composer, formatReply(snapshot.source, field.value))) {
+    if (appendToComposer(client, snapshot.agentId, snapshot.composer, formatReply(snapshot.source, field.value))) {
       hide();
     } else {
       setError("The message box is not available.");

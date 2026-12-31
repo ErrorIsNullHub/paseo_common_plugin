@@ -634,21 +634,38 @@ export async function listAgentImages(
 ): Promise<{ images: LightboxImage[] }> {
   const timeline = paseo.agents.ref(agentId).timeline;
   const pages = [];
-  let page = await timeline.refetch({
-    direction: "tail",
-    limit: PAGE_SIZE,
-    projection: "canonical",
-  });
+  let page;
+  try {
+    page = await timeline.refetch({
+      direction: "tail",
+      limit: PAGE_SIZE,
+      projection: "canonical",
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (/agent not found/i.test(msg)) {
+      return { images: [] };
+    }
+    throw error;
+  }
   pages.unshift(page);
   let safety = 0;
   while (page.hasOlder && page.startCursor && safety < 20) {
     safety += 1;
-    page = await timeline.refetch({
-      direction: "before",
-      cursor: page.startCursor,
-      limit: PAGE_SIZE,
-      projection: "canonical",
-    });
+    try {
+      page = await timeline.refetch({
+        direction: "before",
+        cursor: page.startCursor,
+        limit: PAGE_SIZE,
+        projection: "canonical",
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/agent not found/i.test(msg)) {
+        return { images: [] };
+      }
+      throw error;
+    }
     pages.unshift(page);
   }
 

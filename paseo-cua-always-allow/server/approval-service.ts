@@ -57,32 +57,25 @@ export class CuaApprovalService {
       readonly description?: string | null;
       readonly metadata?: Readonly<Record<string, unknown>> | null;
     },
-    paseo: PaseoApi,
-  ): Promise<void> {
+  ): Promise<{ readonly type: "allow" } | undefined> {
     const appName = extractComputerUseAppFromRequest(request);
-    if (!appName) return;
-
-    const key = this.pendingKey(agentId, request.id);
-    this.pendingRequests.set(key, { agentId, requestId: request.id, appName });
+    if (!appName) return undefined;
 
     if (!this.cacheLoaded) {
       await this.syncFromSettings();
     }
 
-    if (!isAppAllowed(this.allowedApps, appName)) {
-      return;
+    if (isAppAllowed(this.allowedApps, appName)) {
+      console.log(`[cua-always-allow] Auto-approved "${appName}" for agent ${agentId}`);
+      // Returning `{ type: "allow" }` lets Paseo answer before the request becomes pending;
+      // Paseo does not fire `agent.permission.after` for hook-decided requests, so do not
+      // add this entry to `pendingRequests`.
+      return { type: "allow" };
     }
 
-    try {
-      await paseo.agents.ref(agentId).respondToPermission({
-        requestId: request.id,
-        response: { behavior: "allow" },
-      });
-      this.pendingRequests.delete(key);
-      console.log(`[cua-always-allow] Auto-approved "${appName}" for agent ${agentId}`);
-    } catch (error) {
-      console.error(`[cua-always-allow] Failed to auto-approve "${appName}" (${request.id}):`, error);
-    }
+    const key = this.pendingKey(agentId, request.id);
+    this.pendingRequests.set(key, { agentId, requestId: request.id, appName });
+    return undefined;
   }
 
   handlePermissionAfter(agentId: string, requestId: string): void {
