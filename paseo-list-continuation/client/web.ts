@@ -63,7 +63,35 @@ interface KeyDownEvent {
   stopPropagation(): void;
 }
 
+interface StaticRangeInitLike {
+  readonly startContainer: DomNodeLike;
+  readonly startOffset: number;
+  readonly endContainer: DomNodeLike;
+  readonly endOffset: number;
+}
+
+interface StaticRangeLike {
+  readonly startContainer: DomNodeLike;
+  readonly startOffset: number;
+  readonly endContainer: DomNodeLike;
+  readonly endOffset: number;
+}
+
+interface InputEventInitLike {
+  readonly bubbles?: boolean;
+  readonly cancelable?: boolean;
+  readonly inputType: string;
+  readonly data?: string | null;
+  readonly targetRanges?: readonly StaticRangeLike[];
+}
+
+interface DispatchedInputEventLike {
+  readonly defaultPrevented: boolean;
+}
+
 declare const HTMLTextAreaElement: (new () => TextArea) | undefined;
+declare const InputEvent: (new (type: string, init?: InputEventInitLike) => DispatchedInputEventLike) | undefined;
+declare const StaticRange: (new (init: StaticRangeInitLike) => StaticRangeLike) | undefined;
 declare const window: {
   getSelection(): DomSelectionLike | null;
 };
@@ -169,6 +197,35 @@ function applyLegacyTextAreaEdit(input: TextArea, edit: TextEdit): boolean {
   return true;
 }
 
+function dispatchPromptBeforeInput(
+  editor: DomElementLike & { dispatchEvent?(event: DispatchedInputEventLike): boolean },
+  rangeInit: StaticRangeInitLike,
+  data: string,
+): boolean {
+  if (
+    typeof InputEvent !== "function" ||
+    typeof StaticRange !== "function" ||
+    typeof editor.dispatchEvent !== "function" ||
+    !/[\r\n]/.test(data)
+  ) {
+    return false;
+  }
+  try {
+    const targetRange = new StaticRange(rangeInit);
+    const ev = new InputEvent("beforeinput", {
+      bubbles: true,
+      cancelable: true,
+      inputType: "insertText",
+      data,
+      targetRanges: [targetRange],
+    });
+    editor.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  } catch {
+    return false;
+  }
+}
+
 function applyPromptEditorEdit(
   client: PluginClientLike | undefined,
   editor: DomElementLike,
@@ -191,14 +248,55 @@ function applyPromptEditorEdit(
       }
     }
   } catch {
-    // Fall back to DOM editing for draft/new-workspace composers or older hosts.
+    // Fall back to PromptSession beforeinput / DOM editing for remote hosts and drafts.
+  }
+
+  // Secondary path for remote-host and draft composers: dispatch a synthetic `beforeinput`
+  // with `StaticRange` so Paseo 0.23+'s `PromptSession.handleBeforeInput` applies the edit
+  // synchronously inside ProseMirror without Chromium splitting newlines in `execCommand`.
+  const dispatchable = editor as DomElementLike & {
+    dispatchEvent?(event: DispatchedInputEventLike): boolean;
+  };
+  const startPos = resolvePromptEditorOffset(editor, edit.start);
+  const endPos = resolvePromptEditorOffset(editor, edit.end);
+  if (startPos && endPos && /[\r\n]/.test(edit.replacement)) {
+    if (
+      dispatchPromptBeforeInput(
+        dispatchable,
+        {
+          startContainer: startPos.node,
+          startOffset: startPos.offset,
+          endContainer: endPos.node,
+          endOffset: endPos.offset,
+        },
+        edit.replacement,
+      ) &&
+      readPromptEditorText(editor) === expected
+    ) {
+      setPromptEditorCaret(editor, edit.caret);
+      return true;
+    }
+  } else if (/[\r\n]/.test(expected)) {
+    if (
+      dispatchPromptBeforeInput(
+        dispatchable,
+        {
+          startContainer: editor,
+          startOffset: 0,
+          endContainer: editor,
+          endOffset: editor.childNodes.length,
+        },
+        expected,
+      ) &&
+      readPromptEditorText(editor) === expected
+    ) {
+      setPromptEditorCaret(editor, edit.caret);
+      return true;
+    }
   }
 
   const selection = window.getSelection();
-  if (!selection) return false;
-  const startPos = resolvePromptEditorOffset(editor, edit.start);
-  const endPos = resolvePromptEditorOffset(editor, edit.end);
-  if (!startPos || !endPos) return false;
+  if (!selection || !startPos || !endPos) return false;
 
   const range = document.createRange();
   range.setStart(startPos.node, startPos.offset);

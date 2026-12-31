@@ -189,7 +189,47 @@ declare const document: DomEventTarget & {
   querySelectorAll(selector: string): ArrayLike<DomElement>;
   execCommand(command: "insertText" | "delete", showUi?: boolean, value?: string): boolean;
 };
+interface DomMouseEvent extends DomEvent {
+  readonly button: number;
+}
+
+interface DomStaticRangeInit {
+  readonly startContainer: DomNode;
+  readonly startOffset: number;
+  readonly endContainer: DomNode;
+  readonly endOffset: number;
+}
+
+interface DomStaticRange {
+  readonly startContainer: DomNode;
+  readonly startOffset: number;
+  readonly endContainer: DomNode;
+  readonly endOffset: number;
+}
+
+interface DomInputEventInit {
+  readonly bubbles?: boolean;
+  readonly cancelable?: boolean;
+  readonly inputType: string;
+  readonly data?: string | null;
+  readonly targetRanges?: readonly DomStaticRange[];
+}
+
+interface DomKeyboardEventInit {
+  readonly key: string;
+  readonly code?: string;
+  readonly shiftKey?: boolean;
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly altKey?: boolean;
+  readonly bubbles?: boolean;
+  readonly cancelable?: boolean;
+}
+
 declare const Event: new (type: string, init?: { bubbles?: boolean }) => DomEvent;
+declare const KeyboardEvent: (new (type: string, init?: DomKeyboardEventInit) => DomKeyboardEvent) | undefined;
+declare const InputEvent: (new (type: string, init?: DomInputEventInit) => DomEvent) | undefined;
+declare const StaticRange: (new (init: DomStaticRangeInit) => DomStaticRange) | undefined;
 declare const DataTransfer: new () => DomDataTransfer;
 declare const ClipboardEvent: new (
   type: string,
@@ -255,6 +295,8 @@ interface Snapshot {
   anchor: DomElement;
   composer: DomComposer | null;
   agentId: string | null;
+  /** True only when `agentId` lives on this plugin instance's own host daemon. */
+  ownsAgent: boolean;
 }
 
 function elementOf(node: DomNode | null): DomElement | null {
@@ -266,7 +308,7 @@ function elementOf(node: DomNode | null): DomElement | null {
  * The live selection, or null unless it is non-empty and both of its ends sit
  * in the same chat transcript.
  */
-function readSnapshot(ignore: DomElement): Snapshot | null {
+function readSnapshot(client: PluginClientContext, ignore: DomElement): Snapshot | null {
   const selection = window.getSelection();
   if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
   const preview = selection.toString().trim();
@@ -285,6 +327,8 @@ function readSnapshot(ignore: DomElement): Snapshot | null {
   const last = rects.length > 0 ? rects[rects.length - 1]! : bounds;
   if (first.width === 0 && first.height === 0) return null;
 
+  const agentId = agentIdOf(nearestUnique(transcript, ACTIVE_AGENT_TAB));
+
   return {
     source: readSource(selection, range, start),
     preview,
@@ -292,7 +336,8 @@ function readSnapshot(ignore: DomElement): Snapshot | null {
     last,
     anchor: start,
     composer: usableComposer(nearestUnique(transcript, COMPOSER)),
-    agentId: agentIdOf(nearestUnique(transcript, ACTIVE_AGENT_TAB)),
+    agentId,
+    ownsAgent: isOwnHostAgent(client, agentId),
   };
 }
 
@@ -402,6 +447,15 @@ function findPluginComposer(client: PluginClientContext, agentId: string | null)
   }
 }
 
+/**
+ * `client.composers({ agentId })` checks this plugin's host session synchronously.
+ * Returns false for agents living on another connected Paseo host (multi-host Desktop)
+ * or drafts that have not been created yet.
+ */
+function isOwnHostAgent(client: PluginClientContext, agentId: string | null): boolean {
+  return findPluginComposer(client, agentId) !== null;
+}
+
 function setTextAreaDomValue(input: DomTextArea, next: string): boolean {
   if (!input.isConnected) return false;
   const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value")?.set;
@@ -410,8 +464,49 @@ function setTextAreaDomValue(input: DomTextArea, next: string): boolean {
   return input.value === next;
 }
 
-function setPromptEditorDomValue(input: DomElement, next: string): boolean {
+/**
+ * Replaces the full text of Paseo 0.23+'s TipTap/ProseMirror `[data-prompt-editor]`
+ * synchronously via `beforeinput` + `StaticRange` so ProseMirror's `PromptSession`
+ * updates its document and `MessageInput` refs immediately (works across remote hosts
+ * and drafts without relying on `client.composers`).
+ */
+function setPromptEditorDomValue(
+  input: DomElement,
+  next: string,
+  options?: { ensureNewline?: boolean },
+): boolean {
   if (!input.isConnected) return false;
+
+  if (next !== "" && typeof InputEvent === "function" && typeof StaticRange === "function") {
+    const payload = options?.ensureNewline && !/[\r\n]/.test(next) ? `${next}\n` : next;
+    if (/[\r\n]/.test(payload)) {
+      try {
+        const targetRange = new StaticRange({
+          startContainer: input,
+          startOffset: 0,
+          endContainer: input,
+          endOffset: input.childNodes.length,
+        });
+        const beforeInput = new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+          data: payload,
+          targetRanges: [targetRange],
+        });
+        input.dispatchEvent(beforeInput);
+        if (beforeInput.defaultPrevented) {
+          const actual = readPromptEditorText(input);
+          if (actual === payload || actual.trim() === next.trim()) {
+            return true;
+          }
+        }
+      } catch {
+        // Fall through to execCommand fallback below.
+      }
+    }
+  }
+
   input.focus({ preventScroll: true });
   const selection = window.getSelection();
   if (!selection) return false;
@@ -424,7 +519,8 @@ function setPromptEditorDomValue(input: DomElement, next: string): boolean {
   } else {
     document.execCommand("insertText", false, next);
   }
-  return readPromptEditorText(input) === next;
+  const actual = readPromptEditorText(input);
+  return actual === next || (Boolean(options?.ensureNewline) && actual.trim() === next.trim());
 }
 
 function setComposerValue(
@@ -432,6 +528,7 @@ function setComposerValue(
   agentId: string | null,
   input: DomComposer,
   next: string,
+  options?: { ensureNewline?: boolean },
 ): boolean {
   if (!input.isConnected) return false;
   if (isTextArea(input)) {
@@ -446,7 +543,34 @@ function setComposerValue(
       // Locked or detached composer falls back to DOM editing below.
     }
   }
-  return setPromptEditorDomValue(input, next);
+  return setPromptEditorDomValue(input, next, options);
+}
+
+function triggerNativeComposerSubmit(root: DomElement, composer: DomComposer): boolean {
+  if (typeof KeyboardEvent === "function") {
+    const shortcut = readSendShortcut();
+    const isMac = modKey() === "⌘";
+    composer.focus({ preventScroll: true });
+    const ev = new KeyboardEvent("keydown", {
+      key: "Enter",
+      code: "Enter",
+      metaKey: shortcut === "mod-enter" && isMac,
+      ctrlKey: shortcut === "mod-enter" && !isMac,
+      bubbles: true,
+      cancelable: true,
+    });
+    composer.dispatchEvent(ev);
+    if (ev.defaultPrevented) return true;
+  }
+  const sendButtons = root.querySelectorAll('[role="button"], button');
+  for (let i = 0; i < sendButtons.length; i += 1) {
+    const candidate = sendButtons[i] as DomButton;
+    if (isComposerSendButton(candidate, root)) {
+      candidate.dispatchEvent(new Event("click", { bubbles: true }));
+      return true;
+    }
+  }
+  return false;
 }
 
 function appendToComposer(
@@ -489,6 +613,19 @@ function appendToComposer(
     } catch {
       // Fall through to DOM insertion below.
     }
+  }
+
+  if (/[\r\n]/.test(next) && setPromptEditorDomValue(input, next)) {
+    input.focus({ preventScroll: true });
+    const selection = window.getSelection();
+    if (selection) {
+      const range = document.createRange();
+      range.selectNodeContents(input);
+      range.collapse(false);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    return true;
   }
 
   input.focus({ preventScroll: true });
@@ -955,6 +1092,27 @@ export function installSelectionBar(client: PluginClientContext): () => void {
   host.appendChild(field);
   document.body.appendChild(host);
 
+  // Coordinate across multiple installed host instances in one Paseo Desktop window:
+  // if another host's quote plugin owns an agent, yield that tab to the owning instance.
+  type OwnerRegistry = Set<(agentId: string) => boolean>;
+  const ownerGlobal = globalThis as unknown as { __paseoQuoteOwners?: OwnerRegistry };
+  const ownerRegistry = (ownerGlobal.__paseoQuoteOwners ??= new Set());
+  const ownsHere = (agentId: string) => isOwnHostAgent(client, agentId);
+  ownerRegistry.add(ownsHere);
+
+  const shouldYieldToAnotherHost = (agentId: string | null, owns: boolean): boolean => {
+    if (owns) return false;
+    if (agentId) {
+      for (const check of ownerRegistry) {
+        if (check !== ownsHere && check(agentId)) return true;
+      }
+    }
+    // If no instance owns this tab (e.g. a remote host without this plugin), only the first
+    // registered instance handles it as a DOM-level fallback.
+    const first = ownerRegistry.values().next().value;
+    return first !== undefined && first !== ownsHere;
+  };
+
   // Active AGY quote bars keyed by composer root element.
   const composerStates = new Map<DomElement, ComposerQuoteState>();
   let nextQuoteId = 1;
@@ -1074,7 +1232,11 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     return true;
   };
 
-  const submitComposerWithQuotes = (state: ComposerQuoteState, event: DomEvent): void => {
+  const submitComposerWithQuotes = (
+    state: ComposerQuoteState,
+    event: DomEvent,
+    viaPointerButton = false,
+  ): void => {
     if (state.submitting || state.quotes.length === 0) return;
 
     const body = readComposerValue(state.composer);
@@ -1084,13 +1246,26 @@ export function installSelectionBar(client: PluginClientContext): () => void {
 
     const resolvedAgentId =
       agentIdOf(nearestUnique(state.root, ACTIVE_AGENT_TAB)) ?? state.agentId;
+    const ownsAgent = isOwnHostAgent(client, resolvedAgentId);
     const hasNativeAttachments = Boolean(state.root.querySelector(ATTACHMENT_TRAY));
 
-    // When there are native file/image attachments or no resolved running agent,
-    // materialize the quote into the composer prompt so Paseo's own submit carries everything.
-    if (!resolvedAgentId || hasNativeAttachments) {
+    // When the agent lives on another connected Paseo host (multi-host Desktop), has native
+    // attachments, is a draft, or the user clicked Paseo's native Send button (which RNW
+    // fires on mouseup), materialize the quote into the composer synchronously so Paseo's
+    // own submit sends it to the exact right host with its native queue/attachment pipeline.
+    if (!ownsAgent || hasNativeAttachments || viaPointerButton) {
+      const savedQuotes = [...state.quotes];
       removeComposerState(state.root);
-      setComposerValue(client, resolvedAgentId, state.composer, fullText);
+      const ok = setComposerValue(client, ownsAgent ? resolvedAgentId : null, state.composer, fullText, {
+        ensureNewline: true,
+      });
+      if (!ok) {
+        const restored = mountComposerQuoteBar(state.composer, resolvedAgentId);
+        if (restored) {
+          restored.quotes = savedQuotes;
+          renderComposerQuotes(restored);
+        }
+      }
       return;
     }
 
@@ -1103,7 +1278,7 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     removeComposerState(state.root);
     clearComposerInput(client, resolvedAgentId, state.composer);
 
-    void sendReply(client.paseo, resolvedAgentId, fullText, readSendBehavior()).catch(
+    void sendReply(client.paseo, resolvedAgentId!, fullText, readSendBehavior()).catch(
       (cause: unknown) => {
         console.error("[quote] Failed to send quoted message", cause);
         const restored = mountComposerQuoteBar(state.composer, resolvedAgentId);
@@ -1157,7 +1332,8 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     submitComposerWithQuotes(state, event);
   };
 
-  const onComposerClick: DomListener = (event) => {
+  const onComposerSendTrigger: DomListener = (event) => {
+    if (event.type === "mouseup" && (event as DomMouseEvent).button !== 0) return;
     const target = elementOf(event.target);
     if (!target) return;
     const root = target.closest(COMPOSER_ROOT);
@@ -1168,7 +1344,7 @@ export function installSelectionBar(client: PluginClientContext): () => void {
 
     const composer = root.querySelector(COMPOSER);
     if (composer) state.composer = composer;
-    submitComposerWithQuotes(state, event);
+    submitComposerWithQuotes(state, event, true);
   };
 
   // Selection bar state machine
@@ -1230,8 +1406,15 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     mode = "bar";
     panel.setAttribute("data-mode", "bar");
     button("quote").disabled = !next.composer;
-    button("reply").disabled = !next.composer && !next.agentId;
-    button("side").disabled = !next.agentId;
+    button("reply").disabled = !next.composer && !next.ownsAgent;
+    const sideButton = button("side");
+    sideButton.disabled = !next.ownsAgent;
+    sideButton.setAttribute(
+      "title",
+      next.ownsAgent
+        ? "Ask about this in a side chat"
+        : "Side chat requires the quote plugin on this host",
+    );
     button("copy").innerHTML = svg(ICON.copy);
     applyPalette(host, next.anchor);
     host.style.setProperty("display", "block", "important");
@@ -1245,7 +1428,9 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     quotePreview.textContent = quotePreviewText(snapshot.preview || snapshot.source.text);
     setError("");
     field.value = "";
-    const canSend = Boolean(snapshot.agentId);
+    const canSend = Boolean(
+      snapshot.ownsAgent || (snapshot.composer && isComposerEmpty(snapshot.composer)),
+    );
     const canAdd = Boolean(snapshot.composer);
     button("add").hidden = kind !== "reply" || !canAdd;
     button("send").hidden = kind !== "reply" || !canSend;
@@ -1320,18 +1505,37 @@ export function installSelectionBar(client: PluginClientContext): () => void {
 
   const send = () => {
     const current = snapshot;
-    if (!current?.agentId || !field.value.trim()) return;
-    const agentId = current.agentId;
+    if (!current || !field.value.trim()) return;
     const text = formatReply(current.source, field.value);
-    void run(async () => {
-      const outcome = await sendReply(client.paseo, agentId, text, readSendBehavior());
-      return outcome === "queued" ? "Queued — sends when the current turn ends" : undefined;
-    });
+
+    if (current.ownsAgent && current.agentId) {
+      const agentId = current.agentId;
+      void run(async () => {
+        const outcome = await sendReply(client.paseo, agentId, text, readSendBehavior());
+        return outcome === "queued" ? "Queued — sends when the current turn ends" : undefined;
+      });
+      return;
+    }
+
+    // Remote-host tab: materialize into the composer and submit through Paseo's native pipeline
+    // when the main composer is empty; otherwise attach to the composer so drafts stay safe.
+    if (current.composer && current.composer.isConnected && isComposerEmpty(current.composer)) {
+      const root = current.composer.closest(COMPOSER_ROOT) ?? current.composer.parentElement;
+      if (
+        root &&
+        setComposerValue(client, null, current.composer, text, { ensureNewline: true }) &&
+        triggerNativeComposerSubmit(root, current.composer)
+      ) {
+        hide();
+        return;
+      }
+    }
+    addReply();
   };
 
   const askSide = () => {
     const current = snapshot;
-    if (!current?.agentId || !field.value.trim()) return;
+    if (!current?.ownsAgent || !current.agentId || !field.value.trim()) return;
     const agentId = current.agentId;
     const question = field.value;
     void run(async () => {
@@ -1383,7 +1587,11 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     const defer = event.ctrlKey || event.metaKey;
     if (mode === "side") {
       askSide();
-    } else if (snapshot?.agentId && (!defer || !snapshot.composer)) {
+    } else if (
+      snapshot &&
+      (snapshot.ownsAgent || (snapshot.composer && isComposerEmpty(snapshot.composer))) &&
+      (!defer || !snapshot.composer)
+    ) {
       send();
     } else {
       addReply();
@@ -1394,8 +1602,8 @@ export function installSelectionBar(client: PluginClientContext): () => void {
   const sync = () => {
     pending = 0;
     if (mode === "reply" || mode === "side") return;
-    const next = readSnapshot(host);
-    if (next) showBar(next);
+    const next = readSnapshot(client, host);
+    if (next && !shouldYieldToAnotherHost(next.agentId, next.ownsAgent)) showBar(next);
     else if (mode === "bar") hide();
   };
   const schedule = () => {
@@ -1426,7 +1634,8 @@ export function installSelectionBar(client: PluginClientContext): () => void {
   };
 
   document.addEventListener("keydown", onComposerKeyDown, true);
-  document.addEventListener("click", onComposerClick, true);
+  document.addEventListener("mouseup", onComposerSendTrigger, true);
+  document.addEventListener("click", onComposerSendTrigger, true);
   document.addEventListener("pointerdown", onPointerDown, true);
   document.addEventListener("pointerup", onPointerUp, true);
   document.addEventListener("keyup", onKeyUp, true);
@@ -1435,10 +1644,12 @@ export function installSelectionBar(client: PluginClientContext): () => void {
   window.addEventListener("resize", onViewportChange);
 
   return () => {
+    ownerRegistry.delete(ownsHere);
     window.clearTimeout(pending);
     window.clearTimeout(flashTimer);
     document.removeEventListener("keydown", onComposerKeyDown, true);
-    document.removeEventListener("click", onComposerClick, true);
+    document.removeEventListener("mouseup", onComposerSendTrigger, true);
+    document.removeEventListener("click", onComposerSendTrigger, true);
     document.removeEventListener("pointerdown", onPointerDown, true);
     document.removeEventListener("pointerup", onPointerUp, true);
     document.removeEventListener("keyup", onKeyUp, true);
