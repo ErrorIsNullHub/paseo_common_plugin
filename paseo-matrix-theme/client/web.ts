@@ -90,9 +90,22 @@ interface DomMutationObserver {
   disconnect(): void;
 }
 
+interface DomComputedStyle {
+  readonly display: string;
+  readonly visibility: string;
+  readonly opacity: string;
+}
+
+interface MatrixThemeOwnerController {
+  claim(): void;
+  release(): void;
+}
+
 declare const window: {
   readonly innerWidth: number;
   readonly innerHeight: number;
+  __paseoMatrixThemeOwners?: Set<MatrixThemeOwnerController>;
+  getComputedStyle?: (el: DomElement) => DomComputedStyle;
   addEventListener(type: string, listener: DomListener): void;
   removeEventListener(type: string, listener: DomListener): void;
   setInterval(handler: () => void, ms: number): number;
@@ -125,7 +138,10 @@ const PANE_SELECTOR = '[data-testid^="workspace-pane-"]';
 const MESSAGE_SELECTOR = '[data-testid="assistant-message"], [data-testid="user-message"]';
 const SETTINGS_DETAIL_SELECTOR = '[data-testid="settings-detail-scroll-body"]';
 const SETTINGS_TITLE_SELECTOR = '[data-testid="settings-detail-header-title"]';
-const SIDEBAR_SELECTOR = '[data-testid="settings-sidebar"], [data-testid="sidebar-nav-scroll"]';
+const NON_CHAT_CONTENT_SELECTOR =
+  '[data-testid="plugin-installed-list"], [data-testid="plugin-directory-list"], [data-testid="plugin-updates"], [data-testid="plugin-page"]';
+const SIDEBAR_SELECTOR =
+  '[data-testid="settings-sidebar"], [data-testid="leading-region-slot"], [data-testid="sidebar-nav-scroll"]';
 
 const GLYPHS = "ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜｦﾝ0123456789:=*+-/|.";
 
@@ -538,6 +554,19 @@ function buildAtmosphereShadowHtml(): string {
 // ---------------------------------------------------------------------------
 // Layout-aware placement for rain viewport & conversation HUD column
 
+function isComputedVisible(el: DomElement): boolean {
+  if (typeof window.getComputedStyle !== "function") return true;
+  try {
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+    const opacity = Number.parseFloat(style.opacity);
+    if (Number.isFinite(opacity) && opacity <= 0.01) return false;
+  } catch {
+    // Ignore style read errors on detached or stubbed elements.
+  }
+  return true;
+}
+
 function findPrimaryVisibleElement(selector: string): { el: DomElement; rect: DomRect } | null {
   const nodes = document.querySelectorAll(selector);
   let best: { el: DomElement; rect: DomRect } | null = null;
@@ -551,6 +580,35 @@ function findPrimaryVisibleElement(selector: string): { el: DomElement; rect: Do
       bestArea = area;
     }
   }
+  return best;
+}
+
+/**
+ * Finds the active left-docked sidebar container (including Paseo's primary `leading-region-slot`)
+ * while ignoring hidden, offscreen, or full-width overlay drawers on narrow viewports.
+ */
+function findDockedLeftSidebar(vw: number): { el: DomElement; rect: DomRect } | null {
+  const nodes = document.querySelectorAll(SIDEBAR_SELECTOR);
+  const maxRight = vw * 0.6;
+  let best: { el: DomElement; rect: DomRect } | null = null;
+  let bestRight = -1;
+  let bestArea = 0;
+
+  for (let i = 0; i < nodes.length; i += 1) {
+    const el = nodes[i]!;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 120 || rect.height <= 60) continue;
+    if (rect.left < -2 || rect.right >= maxRight) continue;
+    if (!isComputedVisible(el)) continue;
+
+    const area = rect.width * rect.height;
+    if (rect.right > bestRight || (rect.right === bestRight && area > bestArea)) {
+      best = { el, rect };
+      bestRight = rect.right;
+      bestArea = area;
+    }
+  }
+
   return best;
 }
 
@@ -582,207 +640,306 @@ function findMatchingRectInScope(
  * Returns cleanup; a clean no-op on mobile native.
  */
 export function installMatrixThemeVisuals(): () => void {
-  if (Platform.OS !== "web" || typeof document === "undefined") return () => {};
-
-  // 1. Scoped stylesheet for native Paseo UI chrome
-  let styleEl = document.getElementById(STYLE_ID);
-  if (!styleEl) {
-    styleEl = document.createElement("style");
-    styleEl.setAttribute("id", STYLE_ID);
-    styleEl.textContent = THEME_CHROME_CSS;
-    document.head.appendChild(styleEl);
-  } else {
-    styleEl.textContent = THEME_CHROME_CSS;
+  if (Platform.OS !== "web" || typeof document === "undefined" || typeof window === "undefined") {
+    return () => {};
   }
 
-  // 2. Atmospheric layer positioned strictly at z-index 0 (below #overlay-root modals & menus)
-  const host = document.createElement("div");
-  host.setAttribute(HOST_ATTR, "");
-  host.style.setProperty("position", "fixed", "important");
-  host.style.setProperty("inset", "0", "important");
-  host.style.setProperty("z-index", "0", "important");
-  host.style.setProperty("pointer-events", "none", "important");
-  host.style.setProperty("display", "none", "important");
+  // Coordinate across multiple connected Paseo hosts in the same Desktop window so only
+  // one instance owns the atmosphere DOM, stylesheet, observers, and layout timer.
+  const owners = (window.__paseoMatrixThemeOwners ??= new Set());
+  let disposed = false;
+  let isOwner = false;
+  let teardownOwner: (() => void) | null = null;
 
-  const shadow = host.attachShadow({ mode: "open" });
-  shadow.innerHTML = buildAtmosphereShadowHtml();
+  const ensureChromeStyle = (): DomElement => {
+    let styleEl = document.getElementById(STYLE_ID);
+    if (!styleEl || !styleEl.isConnected) {
+      styleEl = document.createElement("style");
+      styleEl.setAttribute("id", STYLE_ID);
+      styleEl.textContent = THEME_CHROME_CSS;
+      document.head.appendChild(styleEl);
+    } else if (styleEl.textContent !== THEME_CHROME_CSS) {
+      styleEl.textContent = THEME_CHROME_CSS;
+    }
+    return styleEl;
+  };
 
-  const rainLayer = shadow.querySelector(".rain-layer")!;
-  const rainH = shadow.querySelector(".rain-h")!;
-  const columnHud = shadow.querySelector(".column-hud")!;
-
-  const overlayRoot = document.getElementById("overlay-root");
-  if (overlayRoot && overlayRoot.parentElement === document.body) {
-    document.body.insertBefore(host, overlayRoot);
-  } else {
-    document.body.appendChild(host);
-  }
-
-  let active = false;
-
-  const updateGeometry = () => {
-    if (!active) return;
-    const vw = Math.max(1, window.innerWidth);
-    const vh = Math.max(1, window.innerHeight);
-    const chat = findPrimaryVisibleElement(CHAT_SCROLL_SELECTOR);
-
-    if (chat) {
-      const chatRect = chat.rect;
-      const paneScope = chat.el.closest(PANE_SELECTOR);
-      const composerRect =
-        findMatchingRectInScope(paneScope, COMPOSER_SELECTOR) ??
-        findMatchingRectInScope(null, COMPOSER_SELECTOR);
-      const messageRect = findMatchingRectInScope(chat.el, MESSAGE_SELECTOR, 240);
-      const laneRef = composerRect ?? messageRect;
-
-      // Span the Matrix rain smoothly across the active workspace canvas (just like AGY chat wallpaper)
-      const paneTop = Math.max(0, Math.round(chatRect.top));
-      const paneBottom = Math.min(
-        vh,
-        Math.round(composerRect ? Math.max(chatRect.bottom, composerRect.bottom + 24) : vh),
-      );
-      rainLayer.style.opacity = "1";
-      rainLayer.style.left = `${Math.round(chatRect.left)}px`;
-      rainLayer.style.top = `${paneTop}px`;
-      rainLayer.style.width = `${Math.max(1, Math.round(chatRect.width))}px`;
-      rainLayer.style.height = `${Math.max(1, paneBottom - paneTop)}px`;
-
-      // Position the AGY-style HUD column rails cleanly around the centered conversation lane
-      const colLeft = laneRef
-        ? Math.max(chatRect.left, laneRef.left)
-        : chatRect.left + Math.max(0, (chatRect.width - 820) * 0.5);
-      const colRight = laneRef
-        ? Math.min(chatRect.right, laneRef.right)
-        : chatRect.right - Math.max(0, (chatRect.width - 820) * 0.5);
-
-      const leftGutter = colLeft - chatRect.left;
-      const rightGutter = chatRect.right - colRight;
-      const padLeft = leftGutter >= 24 ? Math.min(20, Math.round(leftGutter * 0.45)) : 2;
-      const padRight = rightGutter >= 24 ? Math.min(20, Math.round(rightGutter * 0.45)) : 2;
-
-      const hudLeft = Math.max(chatRect.left + 1, Math.round(colLeft - padLeft));
-      const hudRight = Math.min(chatRect.right - 1, Math.round(colRight + padRight));
-      const hudWidth = Math.max(120, hudRight - hudLeft);
-
-      // Apply a smoked-glass reading veil across the exact live conversation column so side
-      // rain never spills over prose while keeping a subtle ~7-8% translucent depth in center
-      const localLeft = Math.max(0, hudLeft - Math.round(chatRect.left));
-      const localRight = Math.max(localLeft + 40, hudRight - Math.round(chatRect.left));
-      const featherIn = Math.min(44, Math.round(hudWidth * 0.08));
-      const hMask =
-        `linear-gradient(90deg, ` +
-        `rgba(0,0,0,1) 0px, ` +
-        `rgba(0,0,0,0.92) ${Math.max(0, localLeft - 10)}px, ` +
-        `rgba(0,0,0,0.22) ${localLeft + featherIn}px, ` +
-        `rgba(0,0,0,0.22) ${Math.max(localLeft + featherIn, localRight - featherIn)}px, ` +
-        `rgba(0,0,0,0.92) ${localRight + 10}px, ` +
-        `rgba(0,0,0,1) 100%)`;
-      rainH.style.setProperty("--mx-h-mask", hMask);
-
-      columnHud.style.left = `${hudLeft}px`;
-      columnHud.style.top = `${paneTop}px`;
-      columnHud.style.width = `${hudWidth}px`;
-      columnHud.style.height = `${Math.max(160, paneBottom - paneTop)}px`;
-      columnHud.classList.add("visible");
-    } else {
-      // Settings & other non-chat utility screens: keep left sidebar completely clean,
-      // calm outer gutters, and strongly veil the centered content cards for effortless legibility.
-      columnHud.classList.remove("visible");
-      const settingsDetail = findPrimaryVisibleElement(SETTINGS_DETAIL_SELECTOR);
-      const sidebar = findPrimaryVisibleElement(SIDEBAR_SELECTOR);
-
-      const paneLeft = settingsDetail
-        ? Math.max(0, Math.round(settingsDetail.rect.left))
-        : sidebar
-          ? Math.max(0, Math.round(sidebar.rect.right))
-          : 0;
-      const paneTop = settingsDetail ? Math.max(0, Math.round(settingsDetail.rect.top)) : 0;
-      const paneWidth = settingsDetail
-        ? Math.max(1, Math.round(settingsDetail.rect.width))
-        : Math.max(1, vw - paneLeft);
-      const paneHeight = settingsDetail
-        ? Math.max(1, Math.round(settingsDetail.rect.height))
-        : vh;
-
-      rainLayer.style.opacity = "0.52";
-      rainLayer.style.left = `${paneLeft}px`;
-      rainLayer.style.top = `${paneTop}px`;
-      rainLayer.style.width = `${paneWidth}px`;
-      rainLayer.style.height = `${paneHeight}px`;
-
-      let colLeft = paneLeft + Math.max(0, (paneWidth - 740) * 0.5);
-      let colRight = paneLeft + paneWidth - Math.max(0, (paneWidth - 740) * 0.5);
-      if (settingsDetail) {
-        const titleEl = settingsDetail.el.querySelector(SETTINGS_TITLE_SELECTOR);
-        const titleRowRect = titleEl?.parentElement?.getBoundingClientRect();
-        if (titleRowRect && titleRowRect.width >= 260 && titleRowRect.width <= paneWidth - 32) {
-          colLeft = Math.max(paneLeft, titleRowRect.left - 16);
-          colRight = Math.min(paneLeft + paneWidth, titleRowRect.right + 16);
-        }
-      }
-
-      const localLeft = Math.max(0, Math.round(colLeft - paneLeft));
-      const localRight = Math.max(localLeft + 40, Math.round(colRight - paneLeft));
-      const feather = Math.min(56, Math.round(paneWidth * 0.06));
-      const hMask =
-        `linear-gradient(90deg, ` +
-        `rgba(0,0,0,0.85) 0px, ` +
-        `rgba(0,0,0,0.72) ${Math.max(0, localLeft - feather)}px, ` +
-        `rgba(0,0,0,0.06) ${localLeft + 12}px, ` +
-        `rgba(0,0,0,0.06) ${Math.max(localLeft + 12, localRight - 12)}px, ` +
-        `rgba(0,0,0,0.72) ${Math.min(paneWidth, localRight + feather)}px, ` +
-        `rgba(0,0,0,0.85) 100%)`;
-      rainH.style.setProperty("--mx-h-mask", hMask);
+  const removeForeignHosts = (keep: DomElement | null) => {
+    const existing = document.querySelectorAll(`[${HOST_ATTR}]`);
+    for (let i = 0; i < existing.length; i += 1) {
+      const node = existing[i]!;
+      if (node !== keep) node.remove();
     }
   };
 
-  const activate = () => {
-    if (active) return;
-    active = true;
-    document.documentElement.setAttribute(ACTIVE_ATTR, "true");
-    host.style.setProperty("display", "block", "important");
-    updateGeometry();
-  };
+  const mountOwner = (): (() => void) => {
+    // Sweep any stale or legacy-host atmosphere layers before mounting the single owner host.
+    removeForeignHosts(null);
+    ensureChromeStyle();
 
-  const deactivate = () => {
-    if (!active) return;
-    active = false;
-    columnHud.classList.remove("visible");
+    // Atmospheric layer positioned strictly at z-index 0 (below #overlay-root modals & menus)
+    const host = document.createElement("div");
+    host.setAttribute(HOST_ATTR, "");
+    host.style.setProperty("position", "fixed", "important");
+    host.style.setProperty("inset", "0", "important");
+    host.style.setProperty("z-index", "0", "important");
+    host.style.setProperty("pointer-events", "none", "important");
     host.style.setProperty("display", "none", "important");
-    document.documentElement.removeAttribute(ACTIVE_ATTR);
-  };
 
-  const syncTheme = () => {
-    if (isMatrixThemeSelected()) {
-      activate();
-      updateGeometry();
-    } else {
-      deactivate();
+    const shadow = host.attachShadow({ mode: "open" });
+    shadow.innerHTML = buildAtmosphereShadowHtml();
+
+    const rainLayer = shadow.querySelector(".rain-layer")!;
+    const rainH = shadow.querySelector(".rain-h")!;
+    const columnHud = shadow.querySelector(".column-hud")!;
+
+    const attachHost = () => {
+      if (host.isConnected) return;
+      const overlayRoot = document.getElementById("overlay-root");
+      if (overlayRoot && overlayRoot.parentElement === document.body) {
+        document.body.insertBefore(host, overlayRoot);
+      } else {
+        document.body.appendChild(host);
+      }
+    };
+    attachHost();
+
+    let active = false;
+
+    const updateGeometry = () => {
+      if (!active) return;
+      const vw = Math.max(1, window.innerWidth);
+      const vh = Math.max(1, window.innerHeight);
+      const chat = findPrimaryVisibleElement(CHAT_SCROLL_SELECTOR);
+
+      if (chat) {
+        const chatRect = chat.rect;
+        const paneScope = chat.el.closest(PANE_SELECTOR);
+        const composerRect =
+          findMatchingRectInScope(paneScope, COMPOSER_SELECTOR) ??
+          findMatchingRectInScope(null, COMPOSER_SELECTOR);
+        const messageRect = findMatchingRectInScope(chat.el, MESSAGE_SELECTOR, 240);
+        const laneRef = composerRect ?? messageRect;
+
+        // Span the Matrix rain smoothly across the active workspace canvas (just like AGY chat wallpaper)
+        const paneTop = Math.max(0, Math.round(chatRect.top));
+        const paneBottom = Math.min(
+          vh,
+          Math.round(composerRect ? Math.max(chatRect.bottom, composerRect.bottom + 24) : vh),
+        );
+        rainLayer.style.opacity = "1";
+        rainLayer.style.left = `${Math.round(chatRect.left)}px`;
+        rainLayer.style.top = `${paneTop}px`;
+        rainLayer.style.width = `${Math.max(1, Math.round(chatRect.width))}px`;
+        rainLayer.style.height = `${Math.max(1, paneBottom - paneTop)}px`;
+
+        // Position the AGY-style HUD column rails cleanly around the centered conversation lane
+        const colLeft = laneRef
+          ? Math.max(chatRect.left, laneRef.left)
+          : chatRect.left + Math.max(0, (chatRect.width - 820) * 0.5);
+        const colRight = laneRef
+          ? Math.min(chatRect.right, laneRef.right)
+          : chatRect.right - Math.max(0, (chatRect.width - 820) * 0.5);
+
+        const leftGutter = colLeft - chatRect.left;
+        const rightGutter = chatRect.right - colRight;
+        const padLeft = leftGutter >= 24 ? Math.min(20, Math.round(leftGutter * 0.45)) : 2;
+        const padRight = rightGutter >= 24 ? Math.min(20, Math.round(rightGutter * 0.45)) : 2;
+
+        const hudLeft = Math.max(chatRect.left + 1, Math.round(colLeft - padLeft));
+        const hudRight = Math.min(chatRect.right - 1, Math.round(colRight + padRight));
+        const hudWidth = Math.max(120, hudRight - hudLeft);
+
+        // Apply a smoked-glass reading veil across the exact live conversation column so side
+        // rain never spills over prose while keeping a subtle ~7-8% translucent depth in center
+        const localLeft = Math.max(0, hudLeft - Math.round(chatRect.left));
+        const localRight = Math.max(localLeft + 40, hudRight - Math.round(chatRect.left));
+        const featherIn = Math.min(44, Math.round(hudWidth * 0.08));
+        const hMask =
+          `linear-gradient(90deg, ` +
+          `rgba(0,0,0,1) 0px, ` +
+          `rgba(0,0,0,0.92) ${Math.max(0, localLeft - 10)}px, ` +
+          `rgba(0,0,0,0.22) ${localLeft + featherIn}px, ` +
+          `rgba(0,0,0,0.22) ${Math.max(localLeft + featherIn, localRight - featherIn)}px, ` +
+          `rgba(0,0,0,0.92) ${localRight + 10}px, ` +
+          `rgba(0,0,0,1) 100%)`;
+        rainH.style.setProperty("--mx-h-mask", hMask);
+
+        columnHud.style.left = `${hudLeft}px`;
+        columnHud.style.top = `${paneTop}px`;
+        columnHud.style.width = `${hudWidth}px`;
+        columnHud.style.height = `${Math.max(160, paneBottom - paneTop)}px`;
+        columnHud.classList.add("visible");
+      } else {
+        // Settings, /plugins, and other non-chat screens: keep left sidebar completely clean,
+        // calm outer gutters, and strongly veil the centered content cards for effortless legibility.
+        columnHud.classList.remove("visible");
+        const settingsDetail = findPrimaryVisibleElement(SETTINGS_DETAIL_SELECTOR);
+        const sidebar = findDockedLeftSidebar(vw);
+
+        const paneLeft = settingsDetail
+          ? Math.max(0, Math.round(settingsDetail.rect.left))
+          : sidebar
+            ? Math.max(0, Math.round(sidebar.rect.right))
+            : 0;
+        const paneTop = settingsDetail ? Math.max(0, Math.round(settingsDetail.rect.top)) : 0;
+        const paneWidth = settingsDetail
+          ? Math.max(1, Math.round(settingsDetail.rect.width))
+          : Math.max(1, vw - paneLeft);
+        const paneHeight = settingsDetail
+          ? Math.max(1, Math.round(settingsDetail.rect.height))
+          : vh;
+
+        rainLayer.style.opacity = "0.52";
+        rainLayer.style.left = `${paneLeft}px`;
+        rainLayer.style.top = `${paneTop}px`;
+        rainLayer.style.width = `${paneWidth}px`;
+        rainLayer.style.height = `${paneHeight}px`;
+
+        let colLeft = paneLeft + Math.max(0, (paneWidth - 740) * 0.5);
+        let colRight = paneLeft + paneWidth - Math.max(0, (paneWidth - 740) * 0.5);
+        if (settingsDetail) {
+          const titleEl = settingsDetail.el.querySelector(SETTINGS_TITLE_SELECTOR);
+          const titleRowRect = titleEl?.parentElement?.getBoundingClientRect();
+          if (titleRowRect && titleRowRect.width >= 260 && titleRowRect.width <= paneWidth - 32) {
+            colLeft = Math.max(paneLeft, titleRowRect.left - 16);
+            colRight = Math.min(paneLeft + paneWidth, titleRowRect.right + 16);
+          }
+        } else {
+          const content = findPrimaryVisibleElement(NON_CHAT_CONTENT_SELECTOR);
+          if (
+            content &&
+            content.rect.width >= 260 &&
+            content.rect.left >= paneLeft - 4 &&
+            content.rect.right <= paneLeft + paneWidth + 4
+          ) {
+            colLeft = Math.max(paneLeft, content.rect.left - 12);
+            colRight = Math.min(paneLeft + paneWidth, content.rect.right + 12);
+          }
+        }
+
+        const localLeft = Math.max(0, Math.round(colLeft - paneLeft));
+        const localRight = Math.max(localLeft + 40, Math.round(colRight - paneLeft));
+        const feather = Math.min(56, Math.round(paneWidth * 0.06));
+        const stop1 = Math.max(0, localLeft - feather);
+        const stop2 = Math.max(stop1, localLeft + 12);
+        const stop3 = Math.max(stop2, localRight - 12);
+        const stop4 = Math.min(paneWidth, Math.max(stop3, localRight + feather));
+        const hMask =
+          `linear-gradient(90deg, ` +
+          `rgba(0,0,0,0.85) 0px, ` +
+          `rgba(0,0,0,0.72) ${stop1}px, ` +
+          `rgba(0,0,0,0.06) ${stop2}px, ` +
+          `rgba(0,0,0,0.06) ${stop3}px, ` +
+          `rgba(0,0,0,0.72) ${stop4}px, ` +
+          `rgba(0,0,0,0.85) 100%)`;
+        rainH.style.setProperty("--mx-h-mask", hMask);
+      }
+    };
+
+    const activate = () => {
+      ensureChromeStyle();
+      attachHost();
+      removeForeignHosts(host);
+      if (document.documentElement.getAttribute(ACTIVE_ATTR) !== "true") {
+        document.documentElement.setAttribute(ACTIVE_ATTR, "true");
+      }
+      if (!active) {
+        active = true;
+        host.style.setProperty("display", "block", "important");
+      }
+    };
+
+    const deactivate = () => {
+      if (!active) return;
+      active = false;
+      columnHud.classList.remove("visible");
+      host.style.setProperty("display", "none", "important");
+      document.documentElement.removeAttribute(ACTIVE_ATTR);
+    };
+
+    const syncTheme = () => {
+      if (isMatrixThemeSelected()) {
+        activate();
+        updateGeometry();
+      } else {
+        deactivate();
+      }
+    };
+
+    window.addEventListener("resize", updateGeometry);
+    window.addEventListener("storage", syncTheme);
+
+    let rootObserver: DomMutationObserver | null = null;
+    if (typeof MutationObserver === "function") {
+      rootObserver = new MutationObserver(syncTheme);
+      rootObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["class"],
+      });
     }
+
+    const layoutTimer = window.setInterval(syncTheme, 600);
+    syncTheme();
+
+    return () => {
+      window.clearInterval(layoutTimer);
+      rootObserver?.disconnect();
+      window.removeEventListener("resize", updateGeometry);
+      window.removeEventListener("storage", syncTheme);
+      host.remove();
+      active = false;
+    };
   };
 
-  window.addEventListener("resize", updateGeometry);
-  window.addEventListener("storage", syncTheme);
+  const controller: MatrixThemeOwnerController = {
+    claim() {
+      if (disposed || isOwner) return;
+      const stop = mountOwner();
+      isOwner = true;
+      teardownOwner = stop;
+    },
+    release() {
+      if (!isOwner) return;
+      isOwner = false;
+      const stop = teardownOwner;
+      teardownOwner = null;
+      stop?.();
+    },
+  };
 
-  let rootObserver: DomMutationObserver | null = null;
-  if (typeof MutationObserver === "function") {
-    rootObserver = new MutationObserver(syncTheme);
-    rootObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["class"],
-    });
+  owners.add(controller);
+  if (owners.values().next().value === controller) {
+    controller.claim();
   }
-
-  const layoutTimer = window.setInterval(syncTheme, 600);
-  syncTheme();
 
   return () => {
-    deactivate();
-    window.clearInterval(layoutTimer);
-    rootObserver?.disconnect();
-    window.removeEventListener("resize", updateGeometry);
-    window.removeEventListener("storage", syncTheme);
-    host.remove();
-    styleEl?.remove();
+    if (disposed) return;
+    disposed = true;
+    const wasOwner = isOwner;
+    owners.delete(controller);
+    if (!wasOwner) return;
+
+    controller.release();
+
+    // Hand off seamlessly to the next registered host instance if one is still loaded.
+    let handedOff = false;
+    for (const next of owners) {
+      try {
+        next.claim();
+        handedOff = true;
+        break;
+      } catch {
+        // If a stale controller cannot claim, try the next registered instance.
+      }
+    }
+
+    if (!handedOff) {
+      document.documentElement.removeAttribute(ACTIVE_ATTR);
+      document.getElementById(STYLE_ID)?.remove();
+      if (owners.size === 0) {
+        delete window.__paseoMatrixThemeOwners;
+      }
+    }
   };
 }
