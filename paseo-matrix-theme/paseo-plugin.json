@@ -1,0 +1,14 @@
+{
+  "id": "matrix-theme",
+  "name": "Matrix Theme",
+  "description": "Matrix dark theme matching the AGY Matrix aesthetic: deep #040605 canvas, #00F066 phosphor green, Red/Blue Pill semantic accents, translucent code rain, and HUD flowing column rails",
+  "translations": {
+    "zh-CN": {
+      "name": "黑客帝国主题",
+      "description": "对齐 AGY 风格的高级黑客帝国主题：纯黑基底配矩阵荧光绿主色、红蓝药丸语义点缀，居中通透代码雨与左右会话边界流光轨道"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.22.4"
+  }
+}
